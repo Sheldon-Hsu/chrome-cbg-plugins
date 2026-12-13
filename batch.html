@@ -465,6 +465,23 @@
             padding: 5px;
         }
 
+        /* 「计算当前页」每日次数徽章 */
+        .quota-badge {
+            display: inline-block;
+            margin-left: 10px;
+            padding: 4px 10px;
+            border-radius: 12px;
+            background: rgba(255, 255, 255, 0.15);
+            color: #fff;
+            font-size: 0.78rem;
+            vertical-align: middle;
+            white-space: nowrap;
+        }
+
+        .quota-badge.exhausted {
+            background: #dc3545;
+        }
+
         @media (max-width: 600px) {
             body {
                 padding: 6px;
@@ -498,27 +515,28 @@
         </button>
     </div>
     <div class="section-header">
-        <button id="first_page_btn" class="btn btn-next">
-            <i class="fas fa-home"></i> 首页
-        </button>
-        <button id="pre_page_btn" class="btn btn-next">
-            <i class="fas fa-home"></i> 上一页
-        </button>
-        <button id="next_page_btn" class="btn btn-primary">
-            <i class="fas fa-arrow-right"></i> 下一页
-        </button>
+<!--        <button id="first_page_btn" class="btn btn-next">-->
+<!--            <i class="fas fa-home"></i> 首页-->
+<!--        </button>-->
+<!--        <button id="pre_page_btn" class="btn btn-next">-->
+<!--            <i class="fas fa-home"></i> 上一页-->
+<!--        </button>-->
+<!--        <button id="next_page_btn" class="btn btn-primary">-->
+<!--            <i class="fas fa-arrow-right"></i> 下一页-->
+<!--        </button>-->
     </div>
     <div class="section-header" id="pc_buttons">
         <button id="batch_data" class="btn btn-warning">
             <i class="fas fa-list"></i> 计算当前页
         </button>
-        <button id="auto_batch_btn" class="btn btn-primary pulse">
-            <i class="fas fa-forward"></i> 自动计算多页
-        </button>
-        <button id="hv_scan_btn" class="btn btn-warning"
-                title="逐条打开角色详情页，检测道具超过5件或进阶召唤兽超过1只的角色（使用后台标签页，可随时停止）">
-            <i class="fas fa-exclamation-triangle"></i> 检测高价值
-        </button>
+        <span id="page_quota" class="quota-badge" title="每天最多 50 次，按本地日期 0 点重置">今日剩余 --/50 次</span>
+<!--        <button id="auto_batch_btn" class="btn btn-primary pulse">-->
+<!--            <i class="fas fa-forward"></i> 自动计算多页-->
+<!--        </button>-->
+<!--        <button id="hv_scan_btn" class="btn btn-warning"-->
+<!--                title="逐条打开角色详情页，检测道具超过5件或进阶召唤兽超过1只的角色（使用后台标签页，可随时停止）">-->
+<!--            <i class="fas fa-exclamation-triangle"></i> 检测高价值-->
+<!--        </button>-->
     </div>
     <div class="section-header" id="pocket_buttons" style="display:none">
         <button id="pocket_batch_btn" class="btn btn-primary pulse">
@@ -571,18 +589,18 @@
                 <input type="checkbox" id="ignore_huanian" checked style="width:16px;height:16px;cursor:pointer">
                 <span>忽略花样年华</span>
             </label>
-            <div style="margin-left:auto;display:flex;align-items:center;gap:4px;font-size:0.8rem">
-                <span id="page_count_label">自动翻页数</span>
-                <input type="number" id="page_count" value="10" min="1" max="999"
-                       style="width:45px;padding:3px;border:1px solid #ddd;border-radius:3px;text-align:center;font-size:0.8rem">
-            </div>
+<!--            <div style="margin-left:auto;display:flex;align-items:center;gap:4px;font-size:0.8rem">-->
+<!--                <span id="page_count_label">自动翻页数</span>-->
+<!--                <input type="number" id="page_count" value="10" min="1" max="999"-->
+<!--                       style="width:45px;padding:3px;border:1px solid #ddd;border-radius:3px;text-align:center;font-size:0.8rem">-->
+<!--            </div>-->
         </div>
         <div class="data-item" style="margin-top:4px">
             <div class="compare-option"
                  style="display: flex; align-items: center; gap: 8px; font-size: 0.8rem; flex-wrap: nowrap;">
                 <label style="display: flex; align-items: center; gap: 4px; cursor: pointer; color: #333; white-space: nowrap;">
                     <input type="checkbox" id="addToCompare" checked style="width:16px;height:16px;cursor:pointer">
-                    <span>把当前所有角色加入比对</span>
+                    <span>缓存已读取的</span>
                 </label>
                 <button id="clearCacheBtn" class="btn btn-small"
                         style="display:none; font-size: 0.75rem; padding: 0 2px; white-space: nowrap; flex: 0 0 auto; width: 33%; min-width: 0;">
@@ -623,7 +641,7 @@
     </div>
 
     <div class="legal-section">
-        <p>本插件仅读取当前页面的公开数据，不会存储、上传任何用户数据</p>
+        <p>本插件仅读取当前页面的公开数据，不会上传任何用户数据；每日次数计数只保存在本地浏览器缓存中</p>
         <p>计算结果仅供参考，实际游戏消耗以官方数据为准</p>
         <p>本插件与任何游戏公司无任何关联，非官方出品</p>
         <p>使用本插件即表示您同意自行承担所有风险</p>

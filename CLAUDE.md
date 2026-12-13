@@ -47,6 +47,7 @@ All messages are `chrome.runtime.sendMessage`. The service worker is the hub.
 | `goToFirstPage` / `goToNextPage` | batch | Drive PC pagination manually |
 | `pauseBatchCalc` / `resumeBatchCalc` / `stopBatchCalc` | batch | Set service-worker flags checked between pages/items |
 | `fetchQydFromDetail` | batch | After a row opens its detail tab, read only 乾元丹/机缘 (via `pcExtractDetailData`) and reply `qydFetched` (no high-value check) |
+| `getPageQuota` | batch | Reply `{ok, quota:{date,used,limit,remaining}}` for the daily 「计算当前页」 limit |
 | `batchHighValueScan` | batch | Open each result's detail page in a background tab and run the high-value check |
 | `stopHighValueScan` | batch | Stop the running high-value scan |
 | `batchUpdateData` | background → batch | `{results}` or `{error}` for one list page |
@@ -55,13 +56,13 @@ All messages are `chrome.runtime.sendMessage`. The service worker is the hub.
 | `highValueFetched` | background → batch | `{ordersn, detailUrl, hvDone, hvHigh, hvItemCount, hvItemBreakdown, hvAdvancedPetCount, hvPetChecked, hvLxValues, hvReasons, hvError}` |
 | `highValueScanProgress` | background → batch | `{status: scanning/done, index, total, stopped?}` |
 
-There is no persistent store besides `calcMode`; gold price, guozi price, and the four ratios live only in the inputs and reset to defaults on reload.
+There is no persistent store besides `calcMode` and the 「计算当前页」 daily quota (`batchPageCalcQuota`); gold price, guozi price, and the four ratios live only in the inputs and reset to defaults on reload.
 
 ### PC vs pocket mode
 
 Mode is chosen in `index.js` and read from `chrome.storage.local` by both `sidebar.js` and `batch.js` (it drives which buttons show and their labels).
 
-- PC (`xyq.cbg.163.com`): batch pagination relies on the page's global `pager`/`goto`; list data is embedded JSON in `textarea#other_info_<ordersn>`; each row links to a detail page.
+- PC (`xyq.cbg.163.com`, 新版 SPA): 列表页是 `/web/advance/search-result?search_type=overall_search_role`（Vue 表格），数据在 Pinia `productList.$state.items` 里，分页用 `productList.onPageChange(n)`（`pager = {cur_page,total_pages}`）；每条的 `other_info` 被混淆，页面全局 `window.decode_desc()` 能解回旧版同款 JSON。详情页是 `/web/equip/<serverid>/<eid>`。旧入口 `cgi-bin/xyq_overall_search.py` 已废弃（返回 `no such act()`），新版列表接口是 `/cgi-bin/recommend.py`。新版**必须登录**才能搜索/看列表（`AllowAnonymousBrowsing:false`）。
 - Pocket (`xyq-m.cbg.163.com`): no pagination — the code clicks each `.list-item-link.product-item.js_product_item` (skipping the recommended area `.root_j7DZQ`), waits for the detail view, switches the `.hair-tab .tabs .item` tabs, and reads text with regexes. Price is `.price_OskaR`.
 
 ## Data extraction
@@ -76,13 +77,13 @@ Both modes produce the same `charData` shape consumed by the calculators:
 
 Key extraction details:
 
-- The PC list JSON (`other_info_*`) has cultivation in `iExptSki1..4` / `iMaxExpt1..4`, pets in `iBeastSki1..4`, and all skills in `all_skills`.
+- 新版列表数据从页面 Pinia `productList.$state.items` 读取，每条的 `other_info` 用页面全局 `window.decode_desc()` 解码成旧版同款 JSON：cultivation in `iExptSki1..4` / `iMaxExpt1..4`, pets in `iBeastSki1..4`, all skills in `all_skills`。`extractPageData` 已删除，列表提取统一由 `pcExtractListData()` 处理（`world:"MAIN"`；`decode_desc` 不可用时回退解析 `large_equip_desc`，但拿不到生活技能明细）。列表项的 `price` 单位是**分**，优先用 `price_desc`（元）。
 - **Field order is authoritative**: `iExptSki1/2/3/4` = 攻击/防御/法术/抗法修炼 and `iBeastSki1/2/3/4` = 攻击/防御/法术/抗法控制力 (per the official `RoleInfoParser.parse_role_xiulian` / `parse_pet_ctrl_skill`). `gongxiu` and `fangxiu` are different price tables (攻修 = 1.5× 防修), so swapping 防御 and 法术 changes the total whenever their levels differ.
 - Life-skill IDs are mapped by `LIFE_SKILL_IDS`/`LIFE_SKILL_MAP` (the 10 skills that have a price table; IDs/names come from the official `game_auto_config.js → life_skill`).
 - School skills are selected by the **official school-skill ID set** (`SCHOOL_SKILL_ID_RANGES`: 1–2, 4–20, 23–25, 29–146, 4001–4007, from `game_auto_config.js → school_skill`), capped at 180. Do not go back to "IDs < 200, top 7 by level": that also catches 剧情技能 (IDs 151–199) and diverges from the detail page. If more than 7 school skills are present, the detail page renders “师门技能信息有误” and no list, so the list extractor also yields zeros.
-- `qyd` and 机缘 (`jyCur`/`jyMax`) are not available in the PC list JSON (`qyd` hard-coded to 0). Clicking a result row opens the detail tab in a new tab and sends `fetchQydFromDetail`; the worker waits 3 s, reuses `pcExtractDetailData`, replies `qydFetched`. Only these two fields are taken from the detail page — everything else is already identical at list-extraction time. The `qydFetched` handler writes `qyd`/`jyCur`/`jyMax` back into `charDataMap` and `cachedRawData` and recomputes that row; `mergePreservingHighValue` keeps them when the same character is scraped again.
-- PC detail extraction uses however many school-skill `<p>` tags are rendered (missing ones count as 0), matching the list extractor's set.
-- Page scrolling/pagination and anything needing page globals run with `world: "MAIN"`; DOM-only extraction runs in the default isolated world.
+- `qyd` and 机缘 (`jyCur`/`jyMax`) are not available in the new list data either (`qyd` hard-coded to 0). Clicking a result row opens the detail tab (`/web/equip/<serverid>/<eid>`) and sends `fetchQydFromDetail`; the worker waits 4 s（最多重试 3 次，每次间隔 2 s），reuses `pcExtractDetailData` and replies `qydFetched`. Only these two fields are taken from the detail page — everything else is already identical at list-extraction time. The `qydFetched` handler writes `qyd`/`jyCur`/`jyMax` back into `charDataMap` and `cachedRawData` and recomputes that row; `mergePreservingHighValue` keeps them when the same character is scraped again.
+- 新版详情页解析按「文本标签 + 页签」：默认 `人物/修炼` 页签读 `攻击修炼：9/20`、`新版乾元丹数量：1`、`月饼粽子机缘：14/69`、`级别：69`、`门派：…`、`价格: ¥…`；再点 `技能` 页签读 `师门技能`/`生活技能` 两段文本（等级在技能名前）。不依赖带哈希的 class；`#role_info_box` 仍是页签内容容器。
+- 列表/分页需要页面全局（Vue 实例、`decode_desc`、`onPageChange`），统一用 `world: "MAIN"`；详情页只读 DOM，用默认 isolated world。
 - `server` is used for the "ignore 花样年华" filter.
 
 ## Cost model
@@ -104,15 +105,16 @@ Lookup-table ranges: `qianyuandan` 0–9, `gongxiu`/`fangxiu`/`bbxiu` 0–25, `x
 ## Batch behavior
 
 - `batch.js` caches raw rows in `cachedRawData`, results in `cachedCalcResults`, and per-`ordersn` full data in `charDataMap`.
+- **「计算当前页」每日次数限制**: 每天最多 50 次（按本地日期 0 点重置）。`background.js` 的 `consumePageQuota()` 在提取前扣减，计数存 `chrome.storage.local` 的 `batchPageCalcQuota = {date:'YYYY-MM-DD', used:N}`（落盘在 Chrome 用户数据目录的 `Local Extension Settings/<扩展ID>/`，浏览器/插件重启不清零）。`batchFetchData` 超限时回 `{error, quota}` 且不提取；`batchUpdateData` 成功/失败都带回 `quota`，`batch.js` 用 `#page_quota` 显示「今日剩余 X/50 次」，剩 0 时禁用按钮；`getPageQuota` 用于页面加载时恢复显示。口袋版「计算多个角色」不受此限制。
 - `addToCompare` (checked by default) merges new pages/items into the cache and dedupes by `ordersn`; otherwise each run replaces the table.
 - Ratio or price changes trigger `recalculateAll()` over the cache; auto-batch pages always merge.
 - `ignore_huanian` (checked by default) drops rows whose `server` contains 花样年华.
 - 「单算窗口」opens `sidebar.html?standalone=1` in a separate popup window (`chrome.windows.create`) while the side panel stays on `batch.html`; the batch loop keeps running. In this mode `sidebar.js` lists game tabs (detail tabs first, then most recently accessed) and sends the selected `tabId` with `fetchData`/`fetchPocketData`. The popup URL also carries the batch page's 金价/修炼果价/四项比例 as query params, so a character scores the same in both windows.
 - Rows are computed from list-page data alone and already match the single calculator; expanding a row only fills the two detail-only fields (乾元丹/机缘) via `qydFetched`. The list extractor therefore has to be exactly right — see the field-order and school-ID notes in “Data extraction”.
-- Tab titles on both sites are all the same (梦幻西游藏宝阁), so the standalone picker labels each tab by injecting a small read-only script (`readTabInfo`): detail pages show server · school · level · price (`.infoList li.names` / `#role_info_box[data-school]` / `.infoList .price`; pocket uses `.pi-info .server` / `.level` / `.price`), list pages show the current page (`第N页/共M页`, from `.pager_bar`) or item count. Falls back to `#` + the last 8 chars of `eid`/order sn. Discarded tabs are not injected.
+- Tab titles on both sites are all the same (梦幻西游藏宝阁), so the standalone picker labels each tab by injecting a small read-only script (`readTabInfo`): 新版 PC 详情页用 `[class*="xyqServerName"]` 取服务器，用正文 `门派：` / `级别：` / `价格: ¥` 取门派、等级、价格（`class*="price_"` 可能匹配到顶部“相似物品推荐”，所以正文优先）；列表页显示本页条数 + 分页栏当前页（`<li class="on_…">`）。口袋版仍用 `.pi-info .server` / `.level` / `.price`。Falls back to `#` + the last 8 chars of `eid`/order sn. Discarded tabs are not injected.
 - Batch start/pagination handlers use `pickBatchTab()`: they prefer the active list-page tab, then the most recently accessed list-page tab, so having a character detail tab active does not make the batch scrape the wrong page.
 - Clicking a result row opens the detail URL in a new tab and expands an editable detail panel; collapsing removes the tab. The panel's 重新计算 reruns `calculateFromData()` with edited values and per-field checkboxes.
-- **High-value hint**: `pcDetectHighValue()` (in `background.js`, injected into the detail page) flags a character when the 道具 area has more than 5 items (counts `#RoleUsingEquips` + `#RoleStoreEquips` + `#RoleSplitEquips`; 法宝/灵宝/神器 excluded) or when more than 1 pet has 历史灵性值 > 10. The pet tab is lazy-loaded, so the function clicks `#role_pets`, reads any visible attribute blocks (`.petAttr`, `.tip-for-pet`, `.solidPetTip`) keyed per node so a pet is never counted twice, and — when blocks are not all rendered — clicks each pet avatar (falling back to `.btn-pet-detail`, then 属性/查看详情 text) until 2 advanced pets are found or all entries are tried; a whole-tab `innerText` scan with multiset diff is the last-resort fallback. Results come back as `highValueFetched` and are kept in `cachedRawData`/`charDataMap` (`hv*` fields), so they survive recalculations and page merges. They render as a row badge and a panel banner. Detection runs **only** when the 「检测高价值」 button is clicked (it walks all uncached rows sequentially using hidden tabs); expanding a row does not trigger it.
+- **High-value hint**: `pcDetectHighValue()` (in `background.js`, injected into the detail page) flags a character when the 道具 area has more than 5 items (counts `#RoleUsingEquips` + `#RoleStoreEquips` + `#RoleSplitEquips` 里的 `img[data_equip_name]`；法宝/灵宝/神器 excluded) or when more than 1 pet has 历史灵性值 > 10. 新版页签内容懒加载：先点 `道具/法宝` 页签再统计，再点 `召唤兽/孩子` 页签，从 `#role_info_box` 当前召唤兽详情里读 `历史灵性值：N`，并逐个点击召唤兽头像（`img[src*="/images/pets/"]`、`child_icon`）收集每只的值（按面板文本去重，避免重复计数）。Results come back as `highValueFetched` and are kept in `cachedRawData`/`charDataMap` (`hv*` fields), so they survive recalculations and page merges. They render as a row badge and a panel banner. Detection runs **only** when the 「检测高价值」 button is clicked (it walks all uncached rows sequentially using hidden tabs); expanding a row does not trigger it.
 - Table sorting is click-to-toggle on `折扣` and `差值`.
 
 ## Gotchas: duplicated logic
@@ -120,7 +122,7 @@ Lookup-table ranges: `qianyuandan` 0–9, `gongxiu`/`fangxiu`/`bbxiu` 0–25, `x
 The extension has no modules, so several algorithms are intentionally (or historically) duplicated. When changing one, grep for the others:
 
 - **Cost lookup/formula** exists twice: `sidebar.js:setCost()` + `calculator()` (DOM-driven) and `batch.js:calculateFromData()` (pure). Change both or results diverge — this includes the `effectiveXiuUpper()` level-based clamp.
-- **PC list extraction** (`extractPageData`) is duplicated in `batchFetchData` and `autoBatchFetch`; the surrounding loop and progress handling also differ slightly. Likewise **pocket detail extraction** is duplicated in `batchFetchPocketData` and `autoBatchPocketFetch`.
+- **PC list extraction** 现在是单一 `pcExtractListData()`（`background.js`），`batchFetchData` 与 `autoBatchFetch` 共用，不要再复制一份；**pocket detail extraction** 仍复制在 `batchFetchPocketData` 与 `autoBatchPocketFetch`。
 - **Default prices** `0.0716` / `85` are hard-coded in `index.html`, `sidebar.html`, and `batch.html`.
 - Skill field names are repeated across background extraction, sidebar input IDs, batch panel HTML, and the calculators.
 

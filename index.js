@@ -21,13 +21,13 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     }
 
-    modePC.addEventListener('click', function () {
-        switchMode('pc');
-    });
+    // modePC.addEventListener('click', function () {
+    //     switchMode('pc');
+    // });
 
-    modePocket.addEventListener('click', function () {
-        switchMode('pocket');
-    });
+    // modePocket.addEventListener('click', function () {
+    //     switchMode('pocket');
+    // });
 
     // 保存模式并跳转页面
     function navigateWithMode(page) {

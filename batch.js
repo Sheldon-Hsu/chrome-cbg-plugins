@@ -417,6 +417,30 @@ document.addEventListener('DOMContentLoaded', async function () {
     const pauseBtn = document.getElementById('pause_btn');
     const stopBtn = document.getElementById('stop_btn');
     const pauseButtons = document.getElementById('pause_buttons');
+    const pageQuotaEl = document.getElementById('page_quota');
+    let pageQuota = null;
+
+    // ===== 「计算当前页」每日次数显示（计数由 background.js 持久化在 chrome.storage.local）=====
+    function renderPageQuota(q) {
+        if (!q) return;
+        pageQuota = q;
+        if (pageQuotaEl) {
+            pageQuotaEl.textContent = '今日剩余 ' + q.remaining + '/' + q.limit + ' 次';
+            pageQuotaEl.classList.toggle('exhausted', q.remaining <= 0);
+            pageQuotaEl.title = '每天最多 ' + q.limit + ' 次，按本地日期 0 点重置';
+        }
+        if (batchBtn) {
+            batchBtn.disabled = q.remaining <= 0;
+            batchBtn.title = q.remaining <= 0 ? '今日次数已用完，请明天再试' : '';
+        }
+    }
+
+    function refreshPageQuota() {
+        chrome.runtime.sendMessage({action: 'getPageQuota'}, (resp) => {
+            if (resp && resp.ok && resp.quota) renderPageQuota(resp.quota);
+        });
+    }
+    refreshPageQuota();
 
     // 自动计算状态标记
     let isAutoBatching = false;
@@ -684,42 +708,42 @@ document.addEventListener('DOMContentLoaded', async function () {
         });
     });
 
-    // 首页按钮
-    firstPageBtn.addEventListener('click', function () {
-        chrome.runtime.sendMessage({action: "goToFirstPage"}, function (response) {
-            if (chrome.runtime.lastError) {
-                alert("跳转失败: " + chrome.runtime.lastError.message);
-                return;
-            }
-            if (response && response.success) {
-                firstPageBtn.textContent = "已回到首页";
-                setTimeout(() => {
-                    firstPageBtn.innerHTML = '<i class="fas fa-home"></i> 首页';
-                }, 1500);
-            } else {
-                alert(response ? response.error : "跳转失败，请确保当前页面是藏宝阁列表页");
-            }
-        });
-    });
-
-
-    // 下一页按钮
-    nextPageBtn.addEventListener('click', function () {
-        chrome.runtime.sendMessage({action: "goToNextPage"}, function (response) {
-            if (chrome.runtime.lastError) {
-                alert("翻页失败: " + chrome.runtime.lastError.message);
-                return;
-            }
-            if (response && response.success) {
-                nextPageBtn.textContent = "已翻到第" + response.page + "页";
-                setTimeout(() => {
-                    nextPageBtn.innerHTML = '<i class="fas fa-arrow-right"></i> 下一页';
-                }, 1500);
-            } else {
-                alert(response ? response.error : "翻页失败，请确保当前页面是藏宝阁列表页");
-            }
-        });
-    });
+    // // 首页按钮
+    // firstPageBtn.addEventListener('click', function () {
+    //     chrome.runtime.sendMessage({action: "goToFirstPage"}, function (response) {
+    //         if (chrome.runtime.lastError) {
+    //             alert("跳转失败: " + chrome.runtime.lastError.message);
+    //             return;
+    //         }
+    //         if (response && response.success) {
+    //             firstPageBtn.textContent = "已回到首页";
+    //             setTimeout(() => {
+    //                 firstPageBtn.innerHTML = '<i class="fas fa-home"></i> 首页';
+    //             }, 1500);
+    //         } else {
+    //             alert(response ? response.error : "跳转失败，请确保当前页面是藏宝阁列表页");
+    //         }
+    //     });
+    // });
+    //
+    //
+    // // 下一页按钮
+    // nextPageBtn.addEventListener('click', function () {
+    //     chrome.runtime.sendMessage({action: "goToNextPage"}, function (response) {
+    //         if (chrome.runtime.lastError) {
+    //             alert("翻页失败: " + chrome.runtime.lastError.message);
+    //             return;
+    //         }
+    //         if (response && response.success) {
+    //             nextPageBtn.textContent = "已翻到第" + response.page + "页";
+    //             setTimeout(() => {
+    //                 nextPageBtn.innerHTML = '<i class="fas fa-arrow-right"></i> 下一页';
+    //             }, 1500);
+    //         } else {
+    //             alert(response ? response.error : "翻页失败，请确保当前页面是藏宝阁列表页");
+    //         }
+    //     });
+    // });
 
     // 清空缓存按钮
     clearCacheBtn.addEventListener('click', function () {
@@ -779,6 +803,11 @@ document.addEventListener('DOMContentLoaded', async function () {
 
     // 批量计算按钮
     batchBtn.addEventListener('click', function () {
+        if (pageQuota && pageQuota.remaining <= 0) {
+            alert('今日「计算当前页」次数已用完（' + pageQuota.limit + '/' + pageQuota.limit + '），请明天再试');
+            return;
+        }
+
         let yxbPrice = parseFloat(document.getElementById('yxbPrice_value').value);
         let guoziPrice = parseFloat(document.getElementById('guoziPrice_value').value);
 
@@ -799,55 +828,57 @@ document.addEventListener('DOMContentLoaded', async function () {
         if (currentMode === 'pocket') {
             chrome.runtime.sendMessage({action: "batchFetchPocketData"});
         } else {
+            // 防止连点重复扣次数；返回消息里会带回最新次数并恢复按钮
+            batchBtn.disabled = true;
             chrome.runtime.sendMessage({action: "batchFetchData"});
         }
     });
 
     // 自动翻页批量计算按钮
-    autoBatchBtn.addEventListener('click', function () {
-        let yxbPrice = parseFloat(document.getElementById('yxbPrice_value').value);
-        let guoziPrice = parseFloat(document.getElementById('guoziPrice_value').value);
-
-        if (!yxbPrice || !guoziPrice) {
-            alert("先输入游戏币价格和修炼果价格");
-            return;
-        }
-
-        let totalPages = parseInt(pageCountInput.value) || 10;
-        if (totalPages < 1) totalPages = 1;
-
-        isAutoBatching = true;
-        isPaused = false;
-        autoBatchBtn.disabled = true;
-        autoBatchBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 计算中...';
-        autoBatchBtn.classList.remove('pulse');
-
-        // 显示暂停/停止按钮
-        if (pauseButtons) pauseButtons.style.display = 'flex';
-        pauseBtn.innerHTML = '<i class="fas fa-pause"></i> 暂停';
-        pauseBtn.classList.remove('btn-warning');
-        pauseBtn.classList.add('btn-secondary');
-
-        document.getElementById('batch_results').style.display = 'block';
-        document.getElementById('batch_progress').style.display = 'block';
-        document.getElementById('batch_progress').textContent = '正在准备自动翻页计算...';
-
-        // 未勾选比对时清空表格
-        if (!addToCompareCheckbox.checked) {
-            document.getElementById('batch_tbody').innerHTML = '';
-            document.getElementById('batch_summary').innerHTML = '';
-            cachedRawData = [];
-            cachedCalcResults = [];
-            charDataMap = {};
-            updateCacheStatus();
-        }
-
-        if (currentMode === 'pocket') {
-            chrome.runtime.sendMessage({action: "autoBatchPocketFetch", totalPages: totalPages});
-        } else {
-            chrome.runtime.sendMessage({action: "autoBatchFetch", totalPages: totalPages});
-        }
-    });
+    // autoBatchBtn.addEventListener('click', function () {
+    //     let yxbPrice = parseFloat(document.getElementById('yxbPrice_value').value);
+    //     let guoziPrice = parseFloat(document.getElementById('guoziPrice_value').value);
+    //
+    //     if (!yxbPrice || !guoziPrice) {
+    //         alert("先输入游戏币价格和修炼果价格");
+    //         return;
+    //     }
+    //
+    //     let totalPages = parseInt(pageCountInput.value) || 10;
+    //     if (totalPages < 1) totalPages = 1;
+    //
+    //     isAutoBatching = true;
+    //     isPaused = false;
+    //     autoBatchBtn.disabled = true;
+    //     autoBatchBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 计算中...';
+    //     autoBatchBtn.classList.remove('pulse');
+    //
+    //     // 显示暂停/停止按钮
+    //     if (pauseButtons) pauseButtons.style.display = 'flex';
+    //     pauseBtn.innerHTML = '<i class="fas fa-pause"></i> 暂停';
+    //     pauseBtn.classList.remove('btn-warning');
+    //     pauseBtn.classList.add('btn-secondary');
+    //
+    //     document.getElementById('batch_results').style.display = 'block';
+    //     document.getElementById('batch_progress').style.display = 'block';
+    //     document.getElementById('batch_progress').textContent = '正在准备自动翻页计算...';
+    //
+    //     // 未勾选比对时清空表格
+    //     if (!addToCompareCheckbox.checked) {
+    //         document.getElementById('batch_tbody').innerHTML = '';
+    //         document.getElementById('batch_summary').innerHTML = '';
+    //         cachedRawData = [];
+    //         cachedCalcResults = [];
+    //         charDataMap = {};
+    //         updateCacheStatus();
+    //     }
+    //
+    //     if (currentMode === 'pocket') {
+    //         chrome.runtime.sendMessage({action: "autoBatchPocketFetch", totalPages: totalPages});
+    //     } else {
+    //         chrome.runtime.sendMessage({action: "autoBatchFetch", totalPages: totalPages});
+    //     }
+    // });
 
     // 口袋版：计算多个角色按钮
     pocketBatchBtn.addEventListener('click', function () {
@@ -934,6 +965,14 @@ document.addEventListener('DOMContentLoaded', async function () {
             const progressEl = document.getElementById('batch_progress');
             const tbodyEl = document.getElementById('batch_tbody');
             const summaryEl = document.getElementById('batch_summary');
+
+            // 更新「计算当前页」剩余次数（持久化在 background 的 chrome.storage.local）
+            if (request.quota) {
+                renderPageQuota(request.quota);
+            } else {
+                // 没带回次数（例如没找到列表页）时刷新一次，避免按钮一直禁用
+                refreshPageQuota();
+            }
 
             if (request.error) {
                 progressEl.textContent = request.error;

@@ -17,6 +17,72 @@ let isBatchStopped = false;
 // 高价值检测扫描状态
 let isHighValueScanStopped = false;
 
+// ========== 「计算当前页」每日次数限制 ==========
+// 计数保存在 chrome.storage.local（Chrome 会把它写入用户目录下的
+// Local Extension Settings/<扩展ID>/ 缓存文件），浏览器/插件重启都不会清零。
+const DAILY_PAGE_CALC_LIMIT = 50;
+const PAGE_QUOTA_KEY = 'batchPageCalcQuota';
+let pageQuotaChain = Promise.resolve();
+
+// 用本地日期做 key（本地时间 0 点自动进入新的一天）
+function quotaDateKey(d) {
+    const t = d || new Date();
+    const m = String(t.getMonth() + 1).padStart(2, '0');
+    const day = String(t.getDate()).padStart(2, '0');
+    return t.getFullYear() + '-' + m + '-' + day;
+}
+
+function normalizePageQuota(raw) {
+    const today = quotaDateKey();
+    const used = raw && raw.date === today
+        ? Math.max(0, parseInt(raw.used, 10) || 0)
+        : 0;
+    return {
+        date: today,
+        used: used,
+        limit: DAILY_PAGE_CALC_LIMIT,
+        remaining: Math.max(0, DAILY_PAGE_CALC_LIMIT - used)
+    };
+}
+
+function readPageQuota() {
+    return new Promise((resolve) => {
+        chrome.storage.local.get([PAGE_QUOTA_KEY], (data) => {
+            resolve(normalizePageQuota(data && data[PAGE_QUOTA_KEY]));
+        });
+    });
+}
+
+function writePageQuota(quota) {
+    return new Promise((resolve) => {
+        chrome.storage.local.set({
+            [PAGE_QUOTA_KEY]: {date: quota.date, used: quota.used}
+        }, () => resolve());
+    });
+}
+
+// 串行执行，避免快速连点造成并发读改写
+function consumePageQuota() {
+    const run = async () => {
+        const quota = await readPageQuota();
+        if (quota.used >= quota.limit) {
+            return {ok: false, quota: quota};
+        }
+        const used = quota.used + 1;
+        const next = {
+            date: quota.date,
+            used: used,
+            limit: quota.limit,
+            remaining: Math.max(0, quota.limit - used)
+        };
+        await writePageQuota(next);
+        return {ok: true, quota: next};
+    };
+    const p = pageQuotaChain.then(run, run);
+    pageQuotaChain = p.catch(() => {});
+    return p;
+}
+
 // 检查是否暂停的辅助函数
 async function checkPauseState() {
     while (isBatchPaused && !isBatchStopped) {
@@ -25,155 +91,151 @@ async function checkPauseState() {
     return !isBatchStopped;
 }
 
-// ========== PC 详情页数据提取 ==========
+// ========== PC 详情页数据提取（新版藏宝阁） ==========
 // 该函数会被注入到角色详情页中执行，必须自包含（不能引用 background.js 里的其他变量）
-function pcExtractDetailData() {
-    function upperLimitSchoolSkill(skillLevel) {
-        if (!skillLevel) return 0;
-        let originLevel = parseInt(skillLevel);
-        return originLevel > 180 ? 180 : originLevel;
-    }
+// 新版详情页路由：/web/equip/<serverid>/<eid>
+// 页面改成 Vue 渲染、class 带哈希，所以这里按「文本标签 + 页签」解析，不依赖具体 class。
+async function pcExtractDetailData() {
+    const delay = ms => new Promise(r => setTimeout(r, ms));
+    const textOf = el => (el ? (el.innerText || el.textContent || '') : '');
+    const clickEl = (el) => {
+        if (!el) return;
+        try {
+            ['mousedown', 'mouseup', 'click'].forEach(type => {
+                el.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, view: window}));
+            });
+        } catch (e) {
+            try { el.click(); } catch (ignore) { /* 忽略 */ }
+        }
+    };
+    // 新版页签是普通元素，文本就是页签名（人物/修炼、技能、道具/法宝、召唤兽/孩子……）
+    const findTab = (label) => {
+        const all = Array.from(document.querySelectorAll('div,span,li,a,button'));
+        return all.find(el => el.children.length === 0 && (el.textContent || '').trim() === label) || null;
+    };
+    const num = v => {
+        const n = parseInt(v, 10);
+        return isNaN(n) ? 0 : n;
+    };
 
     try {
-        // 先确认当前是角色详情页，避免在列表页上产生副作用或抛异常
-        if (!document.getElementById('role_info_box') || !document.querySelector('.infoList')) {
+        if (!document.getElementById('role_info_box')) {
             return {__error: '当前标签页不是角色详情页，请切换到角色详情标签页后再读取'};
         }
 
         const data = {};
 
-        // 切回"基础信息"页签
-        const basicBtn = document.getElementById('role_basic');
-        if (basicBtn) basicBtn.click();
+        // 1）先切到「人物/修炼」页签，读取价格、等级、门派、乾元丹、机缘、修炼
+        const xiuTab = findTab('人物/修炼');
+        if (xiuTab) clickEl(xiuTab);
+        for (let i = 0; i < 40; i++) {
+            if (/攻击修炼|新版乾元丹数量/.test(document.body.innerText || '')) break;
+            await delay(150);
+        }
 
-        // 价格
-        const priceBox = document.querySelector('.infoList').querySelector('.price');
-        if (priceBox) {
-            const spans = Array.from(priceBox.querySelectorAll('span'));
-            for (const span of spans) {
-                if (span.textContent.includes('元')) {
-                    const parts = span.textContent.replace(/\s/g, '').split('￥');
-                    if (parts.length > 1) {
-                        data.price = parts[1].split('（元）')[0].trim();
-                    }
-                    break;
-                }
+        const bodyText = document.body.innerText || '';
+
+        // 价格：页面文本形如「价格:\n\n¥2288.00」
+        let m = bodyText.match(/价格[：:]\s*[¥￥]?\s*([\d,]+(?:\.\d+)?)/);
+        if (m) data.price = m[1].replace(/,/g, '');
+        if (!data.price) {
+            const priceEl = document.querySelector('[class*="price_"]');
+            const pm = textOf(priceEl).match(/[¥￥]\s*([\d,]+(?:\.\d+)?)/);
+            if (pm) data.price = pm[1].replace(/,/g, '');
+        }
+
+        // 门派（注意别匹配到「历史门派」）
+        m = bodyText.match(/(?:^|\n)\s*门派[：:]\s*([\u4e00-\u9fa5]+)/);
+        if (m) data.school = m[1];
+        if (!data.school) {
+            const schoolEl = document.querySelector('[class*="equipName"]');
+            const sm = textOf(schoolEl).match(/([\u4e00-\u9fa5]+)\s*\|/);
+            if (sm) data.school = sm[1];
+        }
+
+        // 角色等级（用于按等级折算修炼有效上限）
+        m = bodyText.match(/级别[：:]\s*(\d+)/);
+        if (m) data.level = num(m[1]);
+        if (!data.level) {
+            const nameEl = document.querySelector('[class*="equipName"]');
+            const lm = textOf(nameEl).match(/(\d+)\s*级/);
+            if (lm) data.level = num(lm[1]);
+        }
+
+        // 乾元丹 / 机缘
+        m = bodyText.match(/新版乾元丹数量[：:]\s*(\d+)/);
+        if (m) data.qyd = num(m[1]);
+        m = bodyText.match(/月饼粽子机缘[：:]\s*(\d+)\s*\/\s*(\d+)/);
+        if (m) {
+            data.jyCur = num(m[1]);
+            data.jyMax = num(m[2]);
+        }
+
+        // 人物修炼：攻击/防御/法术/抗法
+        const xiuDefs = [
+            ['gjxl', '攻击修炼'], ['fyxl', '防御修炼'],
+            ['fsxl', '法术修炼'], ['kfxl', '抗法修炼']
+        ];
+        for (const [key, label] of xiuDefs) {
+            const mm = bodyText.match(new RegExp(label + '[：:]\\s*(\\d+)(?:\\s*\\/\\s*(\\d+))?'));
+            if (mm) {
+                data[key] = num(mm[1]);
+                data[key + 'Upper'] = num(mm[2]);
             }
         }
 
-        const roleBox = document.getElementById('role_info_box');
-        const kindName = roleBox.querySelector('#kindName');
-        data.school = kindName ? kindName.textContent.trim() : '';
+        // 召唤兽控制修炼：攻击/防御/法术/抗法控制力
+        const petDefs = [
+            ['gjkzl', '攻击控制力'], ['fykzl', '防御控制力'],
+            ['fskzl', '法术控制力'], ['kfkzl', '抗法控制力']
+        ];
+        for (const [key, label] of petDefs) {
+            const mm = bodyText.match(new RegExp(label + '[：:]\\s*(\\d+)'));
+            if (mm) data[key] = num(mm[1]);
+        }
 
-        // 乾元丹 / 机缘 / 角色等级
-        Array.from(roleBox.querySelectorAll('td')).forEach(td => {
-            if (td.textContent.includes('级别')) {
-                const lvMatch = td.textContent.match(/级别[：:]\s*(\d+)/);
-                if (lvMatch) data.level = parseInt(lvMatch[1]) || 0;
+        // 2）切到「技能」页签，读师门技能 / 生活技能
+        const skillTab = findTab('技能');
+        if (skillTab) {
+            clickEl(skillTab);
+            for (let i = 0; i < 40; i++) {
+                const t = textOf(document.getElementById('role_info_box'));
+                if (/师门技能|生活技能/.test(t)) break;
+                await delay(150);
             }
-            if (td.textContent.includes('新版乾元丹数量')) {
-                const parts = td.textContent.split('：');
-                if (parts.length > 1) data.qyd = parts[1].trim();
-            }
-            if (td.textContent.includes('月饼粽子机缘')) {
-                let jyStr = td.textContent.split('：')[1];
-                if (jyStr) {
-                    jyStr = jyStr.trim();
-                    if (jyStr.includes('/')) {
-                        const parts = jyStr.split('/');
-                        data.jyCur = parseInt(parts[0]) || 0;
-                        data.jyMax = parseInt(parts[1]) || 0;
-                    }
-                }
-            }
-        });
+            await delay(200);
+        }
+        const boxText = textOf(document.getElementById('role_info_box'));
 
-        // 人物 / 宠物修炼
-        Array.from(roleBox.querySelectorAll('th')).forEach(th => {
-            if (th.textContent.includes('攻击修炼')) {
-                const valueCell = th.nextElementSibling;
-                if (!valueCell) return;
-                const gjxlAndupper = valueCell.textContent.trim();
-                data.gjxl = gjxlAndupper.split("/")[0];
-                data.gjxlUpper = gjxlAndupper.split("/")[1];
-            }
-            if (th.textContent.includes('防御修炼')) {
-                const valueCell = th.nextElementSibling;
-                if (!valueCell) return;
-                const fyxlAndupper = valueCell.textContent.trim();
-                data.fyxl = fyxlAndupper.split("/")[0];
-                data.fyxlUpper = fyxlAndupper.split("/")[1];
-            }
-            if (th.textContent.includes('法术修炼')) {
-                const valueCell = th.nextElementSibling;
-                if (!valueCell) return;
-                const fsxlAndupper = valueCell.textContent.trim();
-                data.fsxl = fsxlAndupper.split("/")[0];
-                data.fsxlUpper = fsxlAndupper.split("/")[1];
-            }
-            if (th.textContent.includes('抗法修炼')) {
-                const valueCell = th.nextElementSibling;
-                if (!valueCell) return;
-                const kfxlAndupper = valueCell.textContent.trim();
-                data.kfxl = kfxlAndupper.split("/")[0];
-                data.kfxlUpper = kfxlAndupper.split("/")[1];
-            }
-            if (th.textContent.includes('攻击控制力')) {
-                const valueCell = th.nextElementSibling;
-                if (valueCell) data.gjkzl = valueCell.textContent.trim();
-            }
-            if (th.textContent.includes('防御控制力')) {
-                const valueCell = th.nextElementSibling;
-                if (valueCell) data.fykzl = valueCell.textContent.trim();
-            }
-            if (th.textContent.includes('法术控制力')) {
-                const valueCell = th.nextElementSibling;
-                if (valueCell) data.fskzl = valueCell.textContent.trim();
-            }
-            if (th.textContent.includes('抗法控制力')) {
-                const valueCell = th.nextElementSibling;
-                if (valueCell) data.kfkzl = valueCell.textContent.trim();
-            }
-        });
+        // 师门技能：新版文本形如「师门技能\n\n79\n\n乾坤袖\n\n79\n\n修仙术…」，
+        // 等级在技能名前，取该区间内的数字即可；超过 7 个时页面会提示信息有误、不渲染列表。
+        let schoolLevels = [];
+        const schoolSection = boxText.match(/师门技能([\s\S]*?)生活技能/);
+        if (schoolSection) {
+            schoolLevels = (schoolSection[1].match(/\d+/g) || []).map(v => parseInt(v, 10)).filter(v => !isNaN(v));
+        }
+        for (let i = 0; i < 7; i++) {
+            data['skill_' + i] = i < schoolLevels.length ? Math.min(schoolLevels[i], 180) : 0;
+        }
 
-        // 师门技能 / 生活技能
-        const skillBtn = document.getElementById('role_skill');
-        if (skillBtn) skillBtn.click();
-        const skillBox = document.getElementById('role_info_box');
-        const schoolSkillLists = skillBox ? skillBox.querySelector('#school_skill_lists') : null;
-        if (schoolSkillLists) {
-            const skillLevel = Array.from(schoolSkillLists.getElementsByTagName('p'))
-                .map(p => p.textContent);
-            // 只显示已学习的技能（不足 7 个时后面的按 0 处理），与列表页口径一致
-            for (let i = 0; i < 7; i++) {
-                data['skill_' + i] = i < skillLevel.length
-                    ? upperLimitSchoolSkill(skillLevel[i].trim())
-                    : 0;
+        // 生活技能：文本形如「120\n强身术」「84\n冥想」……
+        const lifeMap = {
+            '强身术': 'qs', '冥想': 'mx', '暗器技巧': 'cWeapon', '烹饪技巧': 'cook',
+            '中药医理': 'zy', '养生之道': 'ys', '健身术': 'js', '巧匠之术': 'qj',
+            '强壮': 'strong', '神速': 'speed'
+        };
+        const lifeSection = boxText.match(/生活技能([\s\S]*?)剧情技能/);
+        if (lifeSection) {
+            const re = /(\d+)\s*\n+\s*([\u4e00-\u9fa5]+)/g;
+            let lm;
+            while ((lm = re.exec(lifeSection[1])) !== null) {
+                const name = lm[2].trim();
+                if (lifeMap[name]) data[lifeMap[name]] = num(lm[1]);
             }
         }
 
-        const lifeSkillLists = skillBox ? skillBox.querySelector('#life_skill_lists') : null;
-        if (lifeSkillLists) {
-            lifeSkillLists.querySelectorAll('h5').forEach(h5 => {
-                const pValue = h5.previousElementSibling;
-                if (!pValue) return;
-                const level = pValue.textContent.trim();
-                const name = h5.textContent.trim();
-                if (name === "强壮") data.strong = level;
-                else if (name === "神速") data.speed = level;
-                else if (name === "强身术") data.qs = level;
-                else if (name === "冥想") data.mx = level;
-                else if (name === "暗器技巧") data.cWeapon = level;
-                else if (name === "烹饪技巧") data.cook = level;
-                else if (name === "中药医理") data.zy = level;
-                else if (name === "养生之道") data.ys = level;
-                else if (name === "健身术") data.js = level;
-                else if (name === "巧匠之术") data.qj = level;
-            });
-        }
-
-        // 恢复"基础信息"页签
-        if (basicBtn) basicBtn.click();
+        // 3）切回「人物/修炼」，避免用户看到技能页
+        if (xiuTab) clickEl(xiuTab);
 
         return data;
     } catch (e) {
@@ -181,7 +243,7 @@ function pcExtractDetailData() {
     }
 }
 
-// ========== PC 详情页：检测高价值道具/召唤兽 ==========
+// ========== PC 详情页：检测高价值道具/召唤兽（新版） ==========
 // 该函数会被注入到角色详情页中执行，必须自包含（不能引用 background.js 里的其他变量）
 // 规则：
 //   - “道具/法宝”页签中的装备/道具（含已装备、行囊、拆卖道具，不含法宝/灵宝/神器）超过 5 件
@@ -189,7 +251,6 @@ function pcExtractDetailData() {
 // 满足任意一条即视为可能携带高价值装备/召唤兽。
 async function pcDetectHighValue() {
     const delay = ms => new Promise(r => setTimeout(r, ms));
-    // 页签/宠物入口可能监听 mousedown/mouseup，逐个派发更稳妥
     const fireClick = (el) => {
         if (!el) return;
         try {
@@ -199,6 +260,10 @@ async function pcDetectHighValue() {
         } catch (e) {
             try { el.click(); } catch (ignore) { /* 忽略 */ }
         }
+    };
+    const findTab = (label) => {
+        const all = Array.from(document.querySelectorAll('div,span,li,a,button'));
+        return all.find(el => el.children.length === 0 && (el.textContent || '').trim() === label) || null;
     };
     const out = {
         hvDone: false,
@@ -219,7 +284,18 @@ async function pcDetectHighValue() {
             return out;
         }
 
-        // 1）统计“道具”区域：已装备 / 行囊 / 拆卖道具
+        // 1）切到“道具/法宝”页签（新版内容是懒加载的，不点击不会渲染），
+        //    统计已装备 / 行囊 / 拆卖道具（新版仍沿用这三个 id）
+        const itemTab = findTab('道具/法宝') || findTab('道具');
+        if (itemTab) {
+            fireClick(itemTab);
+            for (let i = 0; i < 40; i++) {
+                // #RoleUsingEquips 本身可能为空表，等 #RoleStoreEquips/道具图标出现再统计
+                if (document.getElementById('RoleStoreEquips') || document.querySelector('img[data_equip_name]')) break;
+                await delay(200);
+            }
+            await delay(300);
+        }
         const countItems = (id) => {
             const el = document.getElementById(id);
             if (!el) return 0;
@@ -234,42 +310,16 @@ async function pcDetectHighValue() {
         };
         out.hvItemCount = out.hvItemBreakdown.using + out.hvItemBreakdown.store + out.hvItemBreakdown.split;
 
-        // 记住当前页签，检测结束后恢复
-        const currentTab = document.querySelector('.tabs li.on');
-        const petsTab = document.getElementById('role_pets');
-        let petBox = document.getElementById('role_info_box');
-        let petReady = false;
-
+        // 2）切到“召唤兽/孩子”页签，逐只查看历史灵性值
+        const petsTab = findTab('召唤兽/孩子') || findTab('召唤兽');
         if (petsTab) {
-            // 2）切换到“召唤兽/孩子”页签（内容为懒加载）
-            const beforeText = petBox ? (petBox.textContent || '') : '';
-            if (!petsTab.classList.contains('on')) fireClick(petsTab);
-
-            const start = Date.now();
-            while (Date.now() - start < 12000) {
-                petBox = document.getElementById('role_info_box') || petBox;
-                const text = petBox ? (petBox.textContent || '') : '';
-                if (text.indexOf('历史灵性值') !== -1) {
-                    petReady = true;
-                    break;
-                }
-                if (petBox && petBox.querySelector('.petAttr, .petZiZhiTb, .btn-pet-detail, .tip-for-pet, .solidPetTip')) {
-                    petReady = true;
-                    break;
-                }
-                // 页签已切换且内容发生变化：即使没有召唤兽也算加载完成
-                if (text !== beforeText && (petsTab.classList.contains('on')
-                    || text.indexOf('查看详情') !== -1 || text.indexOf('召唤兽') !== -1)) {
-                    petReady = true;
-                    break;
-                }
-                await delay(300);
-            }
-
-            // 3）提取页面文本中的“历史灵性值”
+            fireClick(petsTab);
+            const boxText = () => {
+                const box = document.getElementById('role_info_box');
+                return box ? (box.innerText || box.textContent || '') : '';
+            };
             const extractLx = (text) => {
                 const vals = [];
-                if (!text) return vals;
                 const re = /历史灵性值[^0-9]{0,12}(\d{1,3})/g;
                 let m;
                 while ((m = re.exec(text)) !== null) {
@@ -278,149 +328,47 @@ async function pcDetectHighValue() {
                 }
                 return vals;
             };
-            const isVisible = (el) => {
-                if (!el) return false;
-                try {
-                    const st = window.getComputedStyle(el);
-                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                } catch (e) {
-                    return false;
-                }
-            };
-            // 可见的宠物属性块：可能每只召唤兽一块，也可能是点击后弹出的面板
-            const visiblePanels = () => {
-                const all = document.querySelectorAll('.tip-for-pet, .solidPetTip, .petAttr');
-                const list = [];
-                for (let i = 0; i < all.length; i++) {
-                    if (isVisible(all[i])) list.push(all[i]);
-                }
-                // 去掉被其它属性块包含的节点，避免嵌套结构重复统计同一只
-                return list.filter(node => !list.some(other => other !== node && other.contains(node)));
-            };
-            const nodeText = (node) => (node ? (node.innerText || node.textContent || '') : '');
-            // 用 innerText 而不是 textContent，避免把 display:none 的模板/隐藏属性也统计进来
-            const petBoxText = () => (petBox ? (petBox.innerText || petBox.textContent || '') : '');
-            const advancedCount = (vals) => vals.filter(v => v > 10).length;
-
-            // 记录每个属性块最近一次已统计的内容：内容变化才重新统计，避免同一只重复计数
-            const panelState = new Map();
-            let petValues = [];
-            const collectPanels = () => {
-                visiblePanels().forEach(node => {
-                    const t = nodeText(node);
-                    if (!t || panelState.get(node) === t) return;
-                    panelState.set(node, t);
-                    extractLx(t).forEach(v => petValues.push(v));
-                });
-            };
-            collectPanels();
-            const initialPanelCount = panelState.size;
-            const hasPanel = initialPanelCount > 0;
-            // 没有可识别的属性块时，直接扫描整个页签文本（属性可能已全部内联渲染）
-            if (!hasPanel) extractLx(petBoxText()).forEach(v => petValues.push(v));
-
-            // 4）逐个点击召唤兽入口，展开尚未渲染的属性
-            if (petReady) {
-                const candidates = [];
-                const pushCandidate = (el) => {
-                    if (!el || candidates.indexOf(el) !== -1) return;
-                    candidates.push(el);
-                };
-                // 按优先级只取一种入口，避免同一只召唤兽被重复计数
-                // 优先用召唤兽/孩子头像（每只一个），排除技能图标和拆卖区
-                document.querySelectorAll('img[src*="/images/pets/"], img[src*="/images/child_icon/"]').forEach(el => {
-                    if (!el.closest('.petSkill, #pet_skill_primary_panel, #not_pet_skill_wrap, .pet-split-img-wrap')) {
-                        pushCandidate(el);
-                    }
-                });
-                if (candidates.length === 0) {
-                    document.querySelectorAll('.btn-pet-detail').forEach(pushCandidate);
-                }
-                if (candidates.length === 0) {
-                    document.querySelectorAll('#role_info_box a, #role_info_box button, #role_info_box span, #role_info_box li').forEach(el => {
-                        const t = (el.textContent || '').replace(/\s/g, '');
-                        if (t === '属性' || t === '查看详情' || t === '查看属性' || t === '详情') {
-                            pushCandidate(el);
-                        }
-                    });
-                }
-                out.hvPetCount = candidates.length;
-
-                // 所有召唤兽的属性块都已内联渲染时无需再点击
-                const allRendered = hasPanel && initialPanelCount >= candidates.length;
-
-                if (candidates.length > 0 && !allRendered && advancedCount(petValues) < 2) {
-                    const maxClicks = Math.min(candidates.length, 30);
-                    // 点击过程中可能出现属性面板：一旦出现就改用面板统计
-                    let panelMode = hasPanel;
-                    // 无属性面板时的兜底：用多重集差集统计整块文本里新增的灵性值
-                    let seenInBox = Object.create(null);
-                    if (!hasPanel) {
-                        extractLx(petBoxText()).forEach(v => {
-                            seenInBox[v] = (seenInBox[v] || 0) + 1;
-                        });
-                    }
-                    const addNewFromBox = (text) => {
-                        const counts = Object.create(null);
-                        Object.keys(seenInBox).forEach(k => { counts[k] = seenInBox[k]; });
-                        const fresh = [];
-                        extractLx(text).forEach(v => {
-                            if (counts[v] > 0) {
-                                counts[v]--;
-                            } else {
-                                fresh.push(v);
-                            }
-                        });
-                        // 新出现的值计入结果，同时记为已统计，避免下次重复计数
-                        fresh.forEach(v => {
-                            petValues.push(v);
-                            counts[v] = (counts[v] || 0) + 1;
-                        });
-                        seenInBox = counts;
-                    };
-
-                    for (let i = 0; i < maxClicks; i++) {
-                        if (advancedCount(petValues) >= 2) break;
-                        const el = candidates[i];
-                        // 跳过会跳转到其它页面的链接，避免检测过程离开详情页
-                        const anchor = el.closest ? el.closest('a[href]') : null;
-                        if (anchor) {
-                            const href = anchor.getAttribute('href') || '';
-                            if (href && href !== '#' && href.indexOf('javascript:') !== 0) continue;
-                        }
-
-                        const beforeBox = hasPanel ? '' : petBoxText();
-                        try {
-                            el.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
-                            el.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
-                        } catch (e) {
-                            // 悬浮事件失败时仍继续尝试点击
-                        }
-                        fireClick(el);
-                        await delay(320);
-
-                        if (!panelMode && visiblePanels().length > 0) panelMode = true;
-                        if (panelMode) {
-                            // 只统计新出现/内容发生变化的属性块
-                            collectPanels();
-                        } else {
-                            const afterBox = petBoxText();
-                            if (afterBox !== beforeBox) addNewFromBox(afterBox);
-                        }
-                    }
-                }
+            for (let i = 0; i < 40; i++) {
+                if (extractLx(boxText()).length > 0) break;
+                await delay(250);
             }
 
-            out.hvPetChecked = petReady || petValues.length > 0;
-            out.hvLxValues = petValues.slice();
-            out.hvAdvancedPetCount = advancedCount(petValues);
-        }
+            const petValues = [];
+            const seenPanels = new Set();
+            const collectPanel = () => {
+                const t = boxText();
+                if (!t) return;
+                const vals = extractLx(t);
+                if (!vals.length) return;
+                // 用“面板文本长度 + 灵性值”做去重，避免同一只召唤兽被重复统计
+                const key = t.length + '|' + vals.join(',');
+                if (seenPanels.has(key)) return;
+                seenPanels.add(key);
+                vals.forEach(v => petValues.push(v));
+            };
+            collectPanel();
 
-        // 恢复原先的页签
-        if (currentTab && currentTab.id && currentTab.id !== 'role_pets') {
-            fireClick(currentTab);
+            // 新版每次只渲染当前召唤兽的“详细信息”，需要点每只召唤兽头像切换
+            const petImgs = Array.from(document.querySelectorAll(
+                'img[src*="/images/pets/"], img[src*="/images/child_icon/"]'
+            )).filter(el => !el.closest('.petSkill, .pet-skill, #pet_skill_primary_panel, .pet-split-img-wrap'));
+            out.hvPetCount = petImgs.length;
+
+            const maxClick = Math.min(petImgs.length, 20);
+            for (let i = 0; i < maxClick; i++) {
+                if (petValues.filter(v => v > 10).length >= 2) break;
+                fireClick(petImgs[i]);
+                await delay(450);
+                collectPanel();
+            }
+
+            out.hvPetChecked = petValues.length > 0;
+            out.hvLxValues = petValues.slice();
+            out.hvAdvancedPetCount = petValues.filter(v => v > 10).length;
+
+            // 切回“人物/修炼”，避免检测结束后停留在召唤兽页
+            const backTab = findTab('人物/修炼');
+            if (backTab) fireClick(backTab);
         }
 
         out.hvDone = true;
@@ -442,6 +390,222 @@ async function pcDetectHighValue() {
         out.hvError = '检测失败: ' + (e && e.message ? e.message : String(e));
     }
     return out;
+}
+
+// ========== PC 列表页数据提取（新版藏宝阁） ==========
+// 新版列表页（/web/advance/search-result?search_type=overall_search_role）是 Vue 渲染的表格，
+// 数据在 Pinia store(productList).$state.items 里；每条的 other_info 被混淆，
+// 页面自带的 window.decode_desc() 能解回旧版 other_info 同款 JSON（含 all_skills / iExptSki*）。
+// 该函数需以 world: "MAIN" 注入（要访问页面全局与 Vue 实例），并且必须自包含。
+function pcExtractListData() {
+    // 只有这 10 个生活技能在 data/data.json 里有价目表，映射来自官方配置
+    // game_auto_config.js → life_skill（201 强身术、202 冥想、203 暗器技巧、
+    // 206 中药医理、208 烹饪技巧、211 养生之道、212 健身术、216 巧匠之术、
+    // 230 强壮、237 神速）。
+    const LIFE_SKILL_IDS = new Set(["201", "202", "203", "206", "208", "211", "212", "216", "230", "237"]);
+    const LIFE_SKILL_MAP = {
+        "201": "qs", "202": "mx", "203": "cWeapon", "206": "zy",
+        "208": "cook", "211": "ys", "212": "js", "216": "qj",
+        "230": "strong", "237": "speed"
+    };
+    // 师门技能 ID 同样来自官方配置 game_auto_config.js → school_skill（共 147 个）。
+    // 详情页是按这份配置渲染的，必须按 ID 精确匹配，不能再用“等级最高的 7 个”去猜。
+    const SCHOOL_SKILL_ID_RANGES = [[1, 2], [4, 20], [23, 25], [29, 146], [4001, 4007]];
+    const SCHOOL_SKILL_IDS = new Set();
+    SCHOOL_SKILL_ID_RANGES.forEach(function (range) {
+        for (let i = range[0]; i <= range[1]; i++) SCHOOL_SKILL_IDS.add(String(i));
+    });
+    const SCHOOL_NAMES = {
+        1: "大唐官府", 2: "化生寺", 3: "方寸山", 4: "狮驼岭", 5: "魔王寨",
+        6: "女儿村", 7: "普陀山", 8: "盘丝洞", 9: "地府", 10: "龙宫",
+        11: "天宫", 12: "五庄观", 13: "凌波城", 14: "无底洞", 15: "女魃墓",
+        16: "花果山", 17: "东海渊", 18: "鬼市", 19: "天机城", 20: "神木林"
+    };
+    function upperLimit(val) {
+        if (!val) return 0;
+        const v = parseInt(val, 10);
+        return v > 180 ? 180 : v;
+    }
+    function numOf(val) {
+        const n = parseInt(val, 10);
+        return isNaN(n) ? 0 : n;
+    }
+    function getStore() {
+        try {
+            const el = document.querySelector('#app') || document.querySelector('[data-v-app]');
+            const app = el && el.__vue_app__;
+            const gp = app && app.config && app.config.globalProperties;
+            const pinia = gp && gp.$pinia;
+            return (pinia && pinia._s && pinia._s.get('productList')) || null;
+        } catch (e) {
+            return null;
+        }
+    }
+    // 兜底：直接从未解码的 large_equip_desc（伪 JSON）里抠需要的数字字段。
+    // 正常情况用不到，只有 decode_desc 不存在或解码失败时才走这里（此时拿不到生活技能明细）。
+    function parseLargeDesc(desc) {
+        const out = {all_skills: {}};
+        if (!desc) return out;
+        const readNum = function (key) {
+            const m = desc.match(new RegExp('"' + key + '":(-?\\d+)'));
+            return m ? parseInt(m[1], 10) : undefined;
+        };
+        ['iGrade', 'iSchool', 'iExptSki1', 'iExptSki2', 'iExptSki3', 'iExptSki4',
+            'iMaxExpt1', 'iMaxExpt2', 'iMaxExpt3', 'iMaxExpt4',
+            'iBeastSki1', 'iBeastSki2', 'iBeastSki3', 'iBeastSki4', 'iNutsNum'].forEach(function (k) {
+            const v = readNum(k);
+            if (v !== undefined) out[k] = v;
+        });
+        const am = desc.match(/"all_skills":\(\[([^\]]*)\]\)/);
+        if (am) {
+            const re = /"(\d+)":(\d+)/g;
+            let m;
+            while ((m = re.exec(am[1])) !== null) out.all_skills[m[1]] = parseInt(m[2], 10);
+        }
+        return out;
+    }
+
+    const store = getStore();
+    if (!store) {
+        return {__error: '未找到新版列表数据。请先打开「全服搜索」结果页（网址含 /web/advance/search-result）'};
+    }
+    const state = store.$state || {};
+    const items = Array.isArray(state.items) ? state.items : [];
+    const pager = state.pager || {};
+    const results = [];
+
+    items.forEach(function (it) {
+        try {
+            let info = null;
+            if (typeof window.decode_desc === 'function' && it.other_info) {
+                try {
+                    info = JSON.parse(window.decode_desc(it.other_info));
+                } catch (e) {
+                    info = null;
+                }
+            }
+            if (!info || typeof info !== 'object') {
+                info = parseLargeDesc(it.large_equip_desc || '');
+            }
+
+            // 价格：新版接口里 price 单位是「分」，price_desc 是元；优先用 price_desc
+            let price = parseFloat(it.price_desc);
+            if (isNaN(price)) {
+                const raw = parseFloat(it.price);
+                price = isNaN(raw) ? 0 : raw / 100;
+            }
+
+            const eid = it.eid || '';
+            const serverid = it.serverid || it.equip_server_sn || '';
+            const detailUrl = eid
+                ? location.origin + '/web/equip/' + serverid + '/' + eid
+                : '';
+
+            const allSkills = info.all_skills || {};
+            const lifeSkills = {};
+            const schoolSkillLevels = [];
+            Object.keys(allSkills).forEach(function (id) {
+                const level = allSkills[id];
+                if (LIFE_SKILL_IDS.has(id)) {
+                    lifeSkills[LIFE_SKILL_MAP[id]] = level;
+                } else if (SCHOOL_SKILL_IDS.has(id)) {
+                    schoolSkillLevels.push(level);
+                }
+            });
+            // 详情页在师门技能超过 7 个时只显示“师门技能信息有误”、不渲染列表，
+            // 单算窗口此时读不到师门技能（按 0 计），这里保持一致。
+            const schoolSkills = schoolSkillLevels.length > 7
+                ? []
+                : schoolSkillLevels.map(upperLimit);
+            while (schoolSkills.length < 7) schoolSkills.push(0);
+
+            const gjxl = numOf(info.iExptSki1 !== undefined ? info.iExptSki1 : it.expt_gongji);
+            const fyxl = numOf(info.iExptSki2 !== undefined ? info.iExptSki2 : it.expt_fangyu);
+            const fsxl = numOf(info.iExptSki3 !== undefined ? info.iExptSki3 : it.expt_fashu);
+            const kfxl = numOf(info.iExptSki4 !== undefined ? info.iExptSki4 : it.expt_kangfa);
+            const gjxlUpper = numOf(info.iMaxExpt1 !== undefined ? info.iMaxExpt1 : it.max_expt_gongji);
+            const fyxlUpper = numOf(info.iMaxExpt2 !== undefined ? info.iMaxExpt2 : it.max_expt_fangyu);
+            const fsxlUpper = numOf(info.iMaxExpt3 !== undefined ? info.iMaxExpt3 : it.max_expt_fashu);
+            const kfxlUpper = numOf(info.iMaxExpt4 !== undefined ? info.iMaxExpt4 : it.max_expt_kangfa);
+            const gjkzl = numOf(info.iBeastSki1 !== undefined ? info.iBeastSki1 : it.bb_expt_gongji);
+            const fykzl = numOf(info.iBeastSki2 !== undefined ? info.iBeastSki2 : it.bb_expt_fangyu);
+            const fskzl = numOf(info.iBeastSki3 !== undefined ? info.iBeastSki3 : it.bb_expt_fashu);
+            const kfkzl = numOf(info.iBeastSki4 !== undefined ? info.iBeastSki4 : it.bb_expt_kangfa);
+
+            results.push({
+                ordersn: it.game_ordersn || eid,
+                name: info.cName || it.equip_name || '',
+                level: numOf(info.iGrade !== undefined ? info.iGrade : it.level),
+                school: it.equip_type_name || SCHOOL_NAMES[info.iSchool] || '',
+                schoolCode: numOf(info.iSchool),
+                server: it.server_name || '',
+                area: it.area_name || '',
+                price: price,
+                detailUrl: detailUrl,
+                // 列表页读不到乾元丹/机缘，固定为 0（点开详情页后再补），与旧版一致
+                qyd: 0,
+                gjxl, gjxlUpper, fsxl, fsxlUpper, fyxl, fyxlUpper, kfxl, kfxlUpper,
+                gjkzl, fskzl, fykzl, kfkzl,
+                skill_0: schoolSkills[0], skill_1: schoolSkills[1],
+                skill_2: schoolSkills[2], skill_3: schoolSkills[3],
+                skill_4: schoolSkills[4], skill_5: schoolSkills[5],
+                skill_6: schoolSkills[6],
+                qs: numOf(lifeSkills.qs), mx: numOf(lifeSkills.mx),
+                cWeapon: numOf(lifeSkills.cWeapon), cook: numOf(lifeSkills.cook),
+                zy: numOf(lifeSkills.zy), ys: numOf(lifeSkills.ys),
+                js: numOf(lifeSkills.js), qj: numOf(lifeSkills.qj),
+                strong: numOf(lifeSkills.strong), speed: numOf(lifeSkills.speed)
+            });
+        } catch (e) {
+            console.warn('解析角色数据失败:', e);
+        }
+    });
+
+    return {
+        results: results,
+        pager: {
+            curPage: numOf(pager.cur_page) || 1,
+            totalPage: numOf(pager.total_pages) || 1
+        }
+    };
+}
+
+// 读取新版列表页分页信息（MAIN world）
+function pcGetPageInfo() {
+    try {
+        const el = document.querySelector('#app') || document.querySelector('[data-v-app]');
+        const app = el && el.__vue_app__;
+        const gp = app && app.config && app.config.globalProperties;
+        const pinia = gp && gp.$pinia;
+        const store = pinia && pinia._s && pinia._s.get('productList');
+        if (!store) return {curPage: 1, totalPage: 1, error: '未找到列表数据'};
+        const p = store.$state.pager || {};
+        return {
+            curPage: parseInt(p.cur_page, 10) || 1,
+            totalPage: parseInt(p.total_pages, 10) || 1
+        };
+    } catch (e) {
+        return {curPage: 1, totalPage: 1, error: String(e && e.message ? e.message : e)};
+    }
+}
+
+// 跳转到指定页（MAIN world）：调用列表 store 自带的分页方法，比模拟点击分页按钮稳定
+function pcGotoPage(page) {
+    try {
+        const el = document.querySelector('#app') || document.querySelector('[data-v-app]');
+        const app = el && el.__vue_app__;
+        const gp = app && app.config && app.config.globalProperties;
+        const pinia = gp && gp.$pinia;
+        const store = pinia && pinia._s && pinia._s.get('productList');
+        if (!store || typeof store.onPageChange !== 'function') {
+            return {success: false, error: '未找到新版分页方法'};
+        }
+        const before = parseInt((store.$state.pager || {}).cur_page, 10) || 0;
+        store.onPageChange(page);
+        return {success: true, page: page, beforePage: before};
+    } catch (e) {
+        return {success: false, error: String(e && e.message ? e.message : e)};
+    }
 }
 
 // 把上面的检测函数注入指定标签页（返回 Promise）
@@ -696,7 +860,10 @@ function isDetailUrl(url, isPocket) {
     try {
         const u = new URL(url || '');
         if (isPocket) return u.pathname.indexOf('/cgi/mweb/equip/') !== -1;
-        return u.pathname === '/equip' || u.pathname.indexOf('/equip') === 0;
+        // 新版详情页：/web/equip/<serverid>/<eid>；旧版：/equip?s=..&eid=..
+        return u.pathname.indexOf('/web/equip/') === 0
+            || u.pathname === '/equip'
+            || u.pathname.indexOf('/equip/') === 0;
     } catch (e) {
         return false;
     }
@@ -747,6 +914,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return;
     }
 
+    // 查询「计算当前页」今日剩余次数（batch.js 打开时刷新显示）
+    if (request.action === "getPageQuota") {
+        readPageQuota().then((quota) => {
+            sendResponse({ok: true, quota: quota});
+        });
+        return true;
+    }
+
     // 暂停批量计算
     if (request.action === "pauseBatchCalc") {
         isBatchPaused = true;
@@ -795,7 +970,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return true;
     }
 
-    // 跳转到首页：调用页面的 goto(1)
+    // 跳转到首页（新版：调用列表页 store 的分页方法）
     if (request.action === "goToFirstPage") {
         chrome.tabs.query({url: "*://xyq.cbg.163.com/*"}, (tabs) => {
             if (!tabs || tabs.length === 0) {
@@ -803,17 +978,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 return;
             }
             const tab = pickBatchTab(tabs, false);
-            const tabId = tab.id;
             chrome.scripting.executeScript({
-                target: {tabId},
+                target: {tabId: tab.id},
                 world: "MAIN",
-                function: () => {
-                    if (typeof window.goto === 'function') {
-                        window.goto(1);
-                        return {success: true, page: 1};
-                    }
-                    return {success: false, error: "页面无 goto 函数"};
-                }
+                function: pcGotoPage,
+                args: [1]
             }, (results) => {
                 if (chrome.runtime.lastError) {
                     sendResponse({success: false, error: "脚本注入失败: " + chrome.runtime.lastError.message});
@@ -823,13 +992,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     sendResponse({success: false, error: "脚本未返回结果"});
                     return;
                 }
-                sendResponse(results[0].result);
+                const r = results[0].result || {};
+                sendResponse(r.success ? {success: true, page: 1} : {success: false, error: r.error || "翻页失败"});
             });
         });
         return true;
     }
 
-    // 跳转到下一页：模拟点击页面渲染后的"下一页"链接
+    // 跳转到下一页（新版：调用列表页 store 的分页方法）
     if (request.action === "goToNextPage") {
         chrome.tabs.query({url: "*://xyq.cbg.163.com/*"}, (tabs) => {
             if (!tabs || tabs.length === 0) {
@@ -837,39 +1007,40 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 return;
             }
             const tab = pickBatchTab(tabs, false);
-            const tabId = tab.id;
             chrome.scripting.executeScript({
-                target: {tabId},
+                target: {tabId: tab.id},
                 world: "MAIN",
-                function: () => {
-                    // 渲染后的分页在 #pager_bar .pages 中
-                    const pagerBar = document.getElementById('pager_bar');
-                    if (!pagerBar) return {success: false, error: "未找到分页栏"};
-                    const links = pagerBar.querySelectorAll('.pages a');
-                    for (const link of links) {
-                        if (link.textContent.trim() === '下一页') {
-                            link.click();
-                            return {success: true, page: (typeof pager !== 'undefined' ? pager.cur_page : 0) + 1};
-                        }
-                    }
-                    return {success: false, error: "未找到下一页链接"};
-                }
-            }, (results) => {
+                function: pcGetPageInfo
+            }, (infoResults) => {
                 if (chrome.runtime.lastError) {
                     sendResponse({success: false, error: "脚本注入失败: " + chrome.runtime.lastError.message});
                     return;
                 }
-                if (!results || !results[0]) {
-                    sendResponse({success: false, error: "脚本未返回结果"});
-                    return;
-                }
-                sendResponse(results[0].result);
+                const info = (infoResults && infoResults[0] && infoResults[0].result) || {};
+                const next = (info.curPage || 1) + 1;
+                chrome.scripting.executeScript({
+                    target: {tabId: tab.id},
+                    world: "MAIN",
+                    function: pcGotoPage,
+                    args: [next]
+                }, (results) => {
+                    if (chrome.runtime.lastError) {
+                        sendResponse({success: false, error: "脚本注入失败: " + chrome.runtime.lastError.message});
+                        return;
+                    }
+                    if (!results || !results[0]) {
+                        sendResponse({success: false, error: "脚本未返回结果"});
+                        return;
+                    }
+                    const r = results[0].result || {};
+                    sendResponse(r.success ? {success: true, page: next} : {success: false, error: r.error || "翻页失败"});
+                });
             });
         });
         return true;
     }
 
-    // 自动翻页批量计算
+    // 自动翻页批量计算（新版：读取 Pinia store 里的列表数据 + 调用 store 分页）
     if (request.action === "autoBatchFetch") {
         const totalPages = request.totalPages || 10;
 
@@ -886,218 +1057,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
         function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-        function scrollToBottom() {
-            window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'});
-        }
-
-        // 获取当前页码和总页数（等待 pager 对象加载）
-        function getPageInfo() {
-            // 尝试从 pager 对象获取
-            if (typeof pager === 'object' && pager.cur_page) {
-                return {curPage: pager.cur_page, totalPage: pager.num_end || 1};
-            }
-            // 尝试从页面 DOM 解析（"第X页, 共Y页"）
-            const pagerBar = document.getElementById('pager_bar');
-            if (pagerBar) {
-                const text = pagerBar.textContent || '';
-                const curMatch = text.match(/第(\d+)页/);
-                const totalMatch = text.match(/共(\d+)页/);
-                if (curMatch && totalMatch) {
-                    return {curPage: parseInt(curMatch[1]), totalPage: parseInt(totalMatch[1])};
-                }
-            }
-            return {curPage: 1, totalPage: 1};
-        }
-
-        // 跳转到下一页：模拟点击渲染后的"下一页"链接（#pager_bar .pages）
-        // 返回点击前的页码，用于后续检测翻页是否完成
-        function gotoNextPage() {
-            const pagerBar = document.getElementById('pager_bar');
-            if (!pagerBar) return {success: false, error: "未找到分页栏"};
-            const links = pagerBar.querySelectorAll('.pages a');
-            for (const link of links) {
-                if (link.textContent.trim() === '下一页') {
-                    const beforePage = (typeof pager !== 'undefined') ? pager.cur_page : 0;
-                    link.click();
-                    return {success: true, page: beforePage + 1, beforePage: beforePage};
-                }
-            }
-            return {success: false, error: "未找到下一页链接"};
-        }
-
-        // 检查页码是否已变化（翻页完成的标志）
-        function checkPageChanged(oldPage) {
-            try {
-                if (typeof pager !== 'object') return false;
-                const curPage = pager.cur_page || 0;
-                // 页码变了，且有数据
-                return curPage > oldPage
-                    && document.querySelectorAll('textarea[id^="other_info_"]').length > 0;
-            } catch (e) {
-                return false;
-            }
-        }
-
-        // 检查页面数据是否已加载完成
-        // 通过检测 textarea 元素和对应的角色链接是否都已渲染
-        function checkDataLoaded() {
-            try {
-                const textareas = document.querySelectorAll('textarea[id^="other_info_"]');
-                if (textareas.length === 0) return false;
-
-                // 检查每个 textarea 是否都有对应的角色链接已渲染
-                let loadedCount = 0;
-                for (const textarea of textareas) {
-                    const ordersn = textarea.id.replace('other_info_', '');
-                    const link = document.querySelector('a[data_game_ordersn="' + ordersn + '"]');
-                    if (link && link.closest('tr')) {
-                        loadedCount++;
-                    }
-                }
-
-                // 至少有一半的数据已渲染完成（考虑可能有部分数据加载失败）
-                return loadedCount >= Math.ceil(textareas.length / 2);
-            } catch (e) {
-                return false;
-            }
-        }
-
-        // 等待数据加载完成的通用函数
-        // maxWait: 最大等待时间（ms），interval: 检查间隔（ms）
-        async function waitForDataLoad(maxWait = 10000, interval = 300) {
-            const startTime = Date.now();
-            while (Date.now() - startTime < maxWait) {
-                if (checkDataLoaded()) {
-                    return true;
-                }
-                await delay(interval);
-            }
-            return false;
-        }
-
-        // 提取当前页面的角色数据（与 batchFetchData 共用同一逻辑）
-        function extractPageData() {
-            // 只有这 10 个生活技能在 data/data.json 里有价目表，映射来自官方配置
-            // game_auto_config.js → life_skill（201 强身术、202 冥想、203 暗器技巧、
-            // 206 中药医理、208 烹饪技巧、211 养生之道、212 健身术、216 巧匠之术、
-            // 230 强壮、237 神速）。
-            const LIFE_SKILL_IDS = new Set(["201","202","203","206","208","211","212","216","230","237"]);
-            const LIFE_SKILL_MAP = {
-                "201": "qs", "202": "mx", "203": "cWeapon", "206": "zy",
-                "208": "cook", "211": "ys", "212": "js", "216": "qj",
-                "230": "strong", "237": "speed"
-            };
-            // 师门技能 ID 同样来自官方配置 game_auto_config.js → school_skill（共 147 个）。
-            // 详情页是按这份配置渲染的，必须按 ID 精确匹配，不能再用“等级最高的 7 个”去猜
-            // （那样会把 ID < 200 的剧情技能算成师门技能，和单算窗口对不上）。
-            const SCHOOL_SKILL_ID_RANGES = [[1, 2], [4, 20], [23, 25], [29, 146], [4001, 4007]];
-            const SCHOOL_SKILL_IDS = new Set();
-            SCHOOL_SKILL_ID_RANGES.forEach(function (range) {
-                for (let i = range[0]; i <= range[1]; i++) SCHOOL_SKILL_IDS.add(String(i));
-            });
-            const SCHOOL_NAMES = {
-                1:"大唐官府",2:"化生寺",3:"方寸山",4:"狮驼岭",5:"魔王寨",
-                6:"女儿村",7:"普陀山",8:"盘丝洞",9:"地府",10:"龙宫",
-                11:"天宫",12:"五庄观",13:"凌波城",14:"无底洞",15:"女魃墓",
-                16:"花果山",17:"东海渊",18:"鬼市",19:"天机城",20:"神木林"
-            };
-            function upperLimit(val) {
-                if (!val) return 0;
-                let v = parseInt(val);
-                return v > 180 ? 180 : v;
-            }
-            const results = [];
-            const textareas = document.querySelectorAll('textarea[id^="other_info_"]');
-            textareas.forEach(textarea => {
-                try {
-                    const ordersn = textarea.id.replace('other_info_', '');
-                    const info = JSON.parse(textarea.value.trim());
-                    const link = document.querySelector('a[data_game_ordersn="' + ordersn + '"]');
-                    if (!link) return;
-                    const row = link.closest('tr');
-                    if (!row) return;
-                    const priceSpan = row.querySelector('span.p1000, span.p10000, span.p100000, span.p1000000');
-                    let price = 0;
-                    if (priceSpan) {
-                        const priceText = priceSpan.textContent.replace(/[^\d.]/g, '');
-                        price = parseFloat(priceText) || 0;
-                    }
-                    const schoolSpan = row.querySelector('span.vertical-middle');
-                    const schoolName = schoolSpan ? schoolSpan.textContent.trim() : (SCHOOL_NAMES[info.iSchool] || '未知');
-                    const detailUrl = link.href || '';
-                    const tds = row.querySelectorAll('td');
-                    let serverName = '';
-                    if (tds.length >= 2) {
-                        const serverTd = tds[tds.length - 2];
-                        const childNodes = serverTd.childNodes;
-                        for (let i = 0; i < childNodes.length; i++) {
-                            const node = childNodes[i];
-                            if (node.nodeType === Node.TEXT_NODE) {
-                                const text = node.textContent.trim();
-                                if (text && !text.includes('限时服务器')) { serverName = text; break; }
-                            } else if (node.tagName === 'BR') { break; }
-                        }
-                    }
-                    // 字段顺序以官方 RoleInfoParser 为准（详情页也是用它渲染的）：
-                    // iExptSki1/2/3/4 = 攻击/防御/法术/抗法修炼，
-                    // iBeastSki1/2/3/4 = 攻击/防御/法术/抗法控制力。
-                    // 之前把 2、3 写反了，防御和法术的价目表不同（攻修是防修的 1.5 倍），
-                    // 只要这两项等级不相等，批量就会和详情页/单算窗口算出不同的总值。
-                    const gjxl = info.iExptSki1 || 0;
-                    const gjxlUpper = info.iMaxExpt1 || 0;
-                    const fyxl = info.iExptSki2 || 0;
-                    const fyxlUpper = info.iMaxExpt2 || 0;
-                    const fsxl = info.iExptSki3 || 0;
-                    const fsxlUpper = info.iMaxExpt3 || 0;
-                    const kfxl = info.iExptSki4 || 0;
-                    const kfxlUpper = info.iMaxExpt4 || 0;
-                    // 列表页无法读取乾元丹信息，固定为0（点开详情页后再补）
-                    const qyd = 0;
-                    const gjkzl = info.iBeastSki1 || 0;
-                    const fykzl = info.iBeastSki2 || 0;
-                    const fskzl = info.iBeastSki3 || 0;
-                    const kfkzl = info.iBeastSki4 || 0;
-                    const allSkills = info.all_skills || {};
-                    const lifeSkills = {};
-                    const schoolSkillLevels = [];
-                    for (const [id, level] of Object.entries(allSkills)) {
-                        if (LIFE_SKILL_IDS.has(id)) {
-                            lifeSkills[LIFE_SKILL_MAP[id]] = level;
-                        } else if (SCHOOL_SKILL_IDS.has(id)) {
-                            schoolSkillLevels.push(level);
-                        }
-                    }
-                    // 详情页在师门技能超过 7 个时只显示“师门技能信息有误”、不渲染列表，
-                    // 单算窗口此时读不到师门技能（按 0 计），这里保持一致。
-                    const schoolSkills = schoolSkillLevels.length > 7
-                        ? []
-                        : schoolSkillLevels.map(upperLimit);
-                    while (schoolSkills.length < 7) schoolSkills.push(0);
-                    results.push({
-                        ordersn, name: info.cName || '', level: info.iGrade || 0,
-                        school: schoolName, schoolCode: info.iSchool || 0,
-                        server: serverName,
-                        price, detailUrl, qyd,
-                        gjxl, gjxlUpper, fsxl, fsxlUpper, fyxl, fyxlUpper, kfxl, kfxlUpper,
-                        gjkzl, fskzl, fykzl, kfkzl,
-                        skill_0: schoolSkills[0], skill_1: schoolSkills[1],
-                        skill_2: schoolSkills[2], skill_3: schoolSkills[3],
-                        skill_4: schoolSkills[4], skill_5: schoolSkills[5],
-                        skill_6: schoolSkills[6],
-                        qs: lifeSkills.qs || 0, mx: lifeSkills.mx || 0,
-                        cWeapon: lifeSkills.cWeapon || 0, cook: lifeSkills.cook || 0,
-                        zy: lifeSkills.zy || 0, ys: lifeSkills.ys || 0,
-                        js: lifeSkills.js || 0, qj: lifeSkills.qj || 0,
-                        strong: lifeSkills.strong || 0, speed: lifeSkills.speed || 0
-                    });
-                } catch (e) {
-                    console.warn('解析角色数据失败:', e);
-                }
-            });
-            return results;
-        }
-
-        // 主流程：逐页提取 + 翻页
         chrome.tabs.query({url: "*://xyq.cbg.163.com/*"}, async (tabs) => {
             if (!tabs || tabs.length === 0) {
                 chrome.runtime.sendMessage({
@@ -1110,10 +1069,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             const tabId = tab.id;
 
             try {
-                // 获取页面信息
-                const pageInfo = await execScript(tabId, {world: "MAIN", function: getPageInfo});
-                const curPage = pageInfo.curPage;
-                const totalPage = pageInfo.totalPage;
+                // 获取当前页码和总页数（新版 pager 在列表 store 里）
+                const pageInfo = await execScript(tabId, {world: "MAIN", function: pcGetPageInfo});
+                const curPage = pageInfo.curPage || 1;
+                const totalPage = pageInfo.totalPage || 1;
                 // 实际计算页数 = 用户设置的页数 和 剩余页数 取较小值
                 const remainingPages = totalPage - curPage + 1;
                 const actualTotal = (remainingPages > 0) ? Math.min(totalPages, remainingPages) : totalPages;
@@ -1152,41 +1111,50 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         status: "extracting"
                     });
 
-                    // 滚动到底部触发懒加载，等待数据加载完成
-                    await execScript(tabId, {world: "MAIN", function: scrollToBottom});
-                    const dataLoaded = await execScript(tabId, {world: "MAIN", function: waitForDataLoad});
-                    if (!dataLoaded) {
-                        // 如果等待超时，再额外等待一小段时间作为兜底
-                        await delay(1000);
+                    // 提取当前页数据（新版数据在 Vue store 中，无需滚动/等待 DOM 渲染）
+                    let pageData = await execScript(tabId, {world: "MAIN", function: pcExtractListData});
+                    if (!pageData || pageData.__error || !pageData.results || pageData.results.length === 0) {
+                        // 页面刚翻页时 store 可能还在请求，稍等重试一次
+                        await delay(1500);
+                        pageData = await execScript(tabId, {world: "MAIN", function: pcExtractListData});
                     }
-
-                    // 提取当前页数据
-                    const results = await execScript(tabId, {function: extractPageData});
+                    if (!pageData || pageData.__error) {
+                        chrome.runtime.sendMessage({
+                            action: "autoBatchProgress",
+                            currentPage: i + 1,
+                            totalPages: actualTotal,
+                            status: "end",
+                            reason: (pageData && pageData.__error) || "未读取到列表数据"
+                        });
+                        return;
+                    }
 
                     // 发回当前页数据
                     chrome.runtime.sendMessage({
                         action: "autoBatchProgress",
                         currentPage: i + 1,
                         totalPages: actualTotal,
-                        results: results || [],
+                        results: pageData.results || [],
                         status: "pageDone"
                     });
 
                     // 如果不是最后一页，翻到下一页
                     if (i < actualTotal - 1) {
-                        // 记录当前页码
-                        const beforePageInfo = await execScript(tabId, {world: "MAIN", function: getPageInfo});
-                        const beforePage = beforePageInfo.curPage;
+                        const current = (pageData.pager && pageData.pager.curPage) || curPage + i;
+                        const target = current + 1;
 
-                        // 点击"下一页"
-                        const navResult = await execScript(tabId, {world: "MAIN", function: gotoNextPage});
+                        const navResult = await execScript(tabId, {
+                            world: "MAIN",
+                            function: pcGotoPage,
+                            args: [target]
+                        });
                         if (!navResult || !navResult.success) {
                             chrome.runtime.sendMessage({
                                 action: "autoBatchProgress",
                                 currentPage: i + 1,
                                 totalPages: actualTotal,
                                 status: "end",
-                                reason: navResult ? navResult.error : "翻页失败"
+                                reason: (navResult && navResult.error) || "翻页失败"
                             });
                             break;
                         }
@@ -1196,8 +1164,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         for (let retry = 0; retry < 30; retry++) {
                             await delay(500);
                             try {
-                                const info = await execScript(tabId, {world: "MAIN", function: getPageInfo});
-                                if (info.curPage > beforePage) {
+                                const info = await execScript(tabId, {world: "MAIN", function: pcGetPageInfo});
+                                if (info.curPage === target) {
                                     pageChanged = true;
                                     break;
                                 }
@@ -1215,13 +1183,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                             });
                             break;
                         }
-
-                        // 翻页成功后，等待数据加载完成
-                        const dataLoaded = await execScript(tabId, {world: "MAIN", function: waitForDataLoad});
-                        if (!dataLoaded) {
-                            // 如果等待超时，再额外等待一小段时间作为兜底
-                            await delay(1000);
-                        }
                     }
                 }
 
@@ -1235,13 +1196,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             } catch (e) {
                 chrome.runtime.sendMessage({
                     action: "autoBatchProgress",
-                    error: "自动计算失败: " + e.message
+                    error: "自动计算失败: " + (e && e.message ? e.message : String(e))
                 });
             }
         });
     }
 
-    // 批量计算：连续提取多页角色数据
+    // 批量计算：提取当前列表页（新版：读取 Pinia store）
     if (request.action === "batchFetchData") {
         // 将 executeScript 包装为 Promise
         function execScript(tabId, opts) {
@@ -1254,174 +1215,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             });
         }
 
-        // 延迟函数
         function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-        // 滚动到页面底部，触发懒加载等页面行为
-        function scrollToBottom() {
-            window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'});
-        }
-
-        // 检查页面数据是否已加载完成
-        // 通过检测 textarea 元素和对应的角色链接是否都已渲染
-        function checkDataLoaded() {
-            try {
-                const textareas = document.querySelectorAll('textarea[id^="other_info_"]');
-                if (textareas.length === 0) return false;
-
-                // 检查每个 textarea 是否都有对应的角色链接已渲染
-                let loadedCount = 0;
-                for (const textarea of textareas) {
-                    const ordersn = textarea.id.replace('other_info_', '');
-                    const link = document.querySelector('a[data_game_ordersn="' + ordersn + '"]');
-                    if (link && link.closest('tr')) {
-                        loadedCount++;
-                    }
-                }
-
-                // 至少有一半的数据已渲染完成（考虑可能有部分数据加载失败）
-                return loadedCount >= Math.ceil(textareas.length / 2);
-            } catch (e) {
-                return false;
-            }
-        }
-
-        // 等待数据加载完成的通用函数
-        // maxWait: 最大等待时间（ms），interval: 检查间隔（ms）
-        async function waitForDataLoad(maxWait = 10000, interval = 300) {
-            const startTime = Date.now();
-            while (Date.now() - startTime < maxWait) {
-                if (checkDataLoaded()) {
-                    return true;
-                }
-                await delay(interval);
-            }
-            return false;
-        }
-
-        // 提取当前页面的角色数据（ISOLATED world，仅读 DOM）
-        function extractPageData() {
-            // 只有这 10 个生活技能在 data/data.json 里有价目表，映射来自官方配置
-            // game_auto_config.js → life_skill（201 强身术、202 冥想、203 暗器技巧、
-            // 206 中药医理、208 烹饪技巧、211 养生之道、212 健身术、216 巧匠之术、
-            // 230 强壮、237 神速）。
-            const LIFE_SKILL_IDS = new Set(["201","202","203","206","208","211","212","216","230","237"]);
-            const LIFE_SKILL_MAP = {
-                "201": "qs", "202": "mx", "203": "cWeapon", "206": "zy",
-                "208": "cook", "211": "ys", "212": "js", "216": "qj",
-                "230": "strong", "237": "speed"
-            };
-            // 师门技能 ID 同样来自官方配置 game_auto_config.js → school_skill（共 147 个）。
-            // 详情页是按这份配置渲染的，必须按 ID 精确匹配，不能再用“等级最高的 7 个”去猜
-            // （那样会把 ID < 200 的剧情技能算成师门技能，和单算窗口对不上）。
-            const SCHOOL_SKILL_ID_RANGES = [[1, 2], [4, 20], [23, 25], [29, 146], [4001, 4007]];
-            const SCHOOL_SKILL_IDS = new Set();
-            SCHOOL_SKILL_ID_RANGES.forEach(function (range) {
-                for (let i = range[0]; i <= range[1]; i++) SCHOOL_SKILL_IDS.add(String(i));
-            });
-            const SCHOOL_NAMES = {
-                1:"大唐官府",2:"化生寺",3:"方寸山",4:"狮驼岭",5:"魔王寨",
-                6:"女儿村",7:"普陀山",8:"盘丝洞",9:"地府",10:"龙宫",
-                11:"天宫",12:"五庄观",13:"凌波城",14:"无底洞",15:"女魃墓",
-                16:"花果山",17:"东海渊",18:"鬼市",19:"天机城",20:"神木林"
-            };
-            function upperLimit(val) {
-                if (!val) return 0;
-                let v = parseInt(val);
-                return v > 180 ? 180 : v;
-            }
-            const results = [];
-            const textareas = document.querySelectorAll('textarea[id^="other_info_"]');
-            textareas.forEach(textarea => {
-                try {
-                    const ordersn = textarea.id.replace('other_info_', '');
-                    const info = JSON.parse(textarea.value.trim());
-                    const link = document.querySelector('a[data_game_ordersn="' + ordersn + '"]');
-                    if (!link) return;
-                    const row = link.closest('tr');
-                    if (!row) return;
-                    const priceSpan = row.querySelector('span.p1000, span.p10000, span.p100000, span.p1000000');
-                    let price = 0;
-                    if (priceSpan) {
-                        const priceText = priceSpan.textContent.replace(/[^\d.]/g, '');
-                        price = parseFloat(priceText) || 0;
-                    }
-                    const schoolSpan = row.querySelector('span.vertical-middle');
-                    const schoolName = schoolSpan ? schoolSpan.textContent.trim() : (SCHOOL_NAMES[info.iSchool] || '未知');
-                    const detailUrl = link.href || '';
-                    const tds = row.querySelectorAll('td');
-                    let serverName = '';
-                    if (tds.length >= 2) {
-                        const serverTd = tds[tds.length - 2];
-                        const childNodes = serverTd.childNodes;
-                        for (let i = 0; i < childNodes.length; i++) {
-                            const node = childNodes[i];
-                            if (node.nodeType === Node.TEXT_NODE) {
-                                const text = node.textContent.trim();
-                                if (text && !text.includes('限时服务器')) { serverName = text; break; }
-                            } else if (node.tagName === 'BR') { break; }
-                        }
-                    }
-                    // 字段顺序以官方 RoleInfoParser 为准（详情页也是用它渲染的）：
-                    // iExptSki1/2/3/4 = 攻击/防御/法术/抗法修炼，
-                    // iBeastSki1/2/3/4 = 攻击/防御/法术/抗法控制力。
-                    // 之前把 2、3 写反了，防御和法术的价目表不同（攻修是防修的 1.5 倍），
-                    // 只要这两项等级不相等，批量就会和详情页/单算窗口算出不同的总值。
-                    const gjxl = info.iExptSki1 || 0;
-                    const gjxlUpper = info.iMaxExpt1 || 0;
-                    const fyxl = info.iExptSki2 || 0;
-                    const fyxlUpper = info.iMaxExpt2 || 0;
-                    const fsxl = info.iExptSki3 || 0;
-                    const fsxlUpper = info.iMaxExpt3 || 0;
-                    const kfxl = info.iExptSki4 || 0;
-                    const kfxlUpper = info.iMaxExpt4 || 0;
-                    // 列表页无法读取乾元丹信息，固定为0（点开详情页后再补）
-                    const qyd = 0;
-                    const gjkzl = info.iBeastSki1 || 0;
-                    const fykzl = info.iBeastSki2 || 0;
-                    const fskzl = info.iBeastSki3 || 0;
-                    const kfkzl = info.iBeastSki4 || 0;
-                    const allSkills = info.all_skills || {};
-                    const lifeSkills = {};
-                    const schoolSkillLevels = [];
-                    for (const [id, level] of Object.entries(allSkills)) {
-                        if (LIFE_SKILL_IDS.has(id)) {
-                            lifeSkills[LIFE_SKILL_MAP[id]] = level;
-                        } else if (SCHOOL_SKILL_IDS.has(id)) {
-                            schoolSkillLevels.push(level);
-                        }
-                    }
-                    // 详情页在师门技能超过 7 个时只显示“师门技能信息有误”、不渲染列表，
-                    // 单算窗口此时读不到师门技能（按 0 计），这里保持一致。
-                    const schoolSkills = schoolSkillLevels.length > 7
-                        ? []
-                        : schoolSkillLevels.map(upperLimit);
-                    while (schoolSkills.length < 7) schoolSkills.push(0);
-                    results.push({
-                        ordersn, name: info.cName || '', level: info.iGrade || 0,
-                        school: schoolName, schoolCode: info.iSchool || 0,
-                        server: serverName,
-                        price, detailUrl, qyd,
-                        gjxl, gjxlUpper, fsxl, fsxlUpper, fyxl, fyxlUpper, kfxl, kfxlUpper,
-                        gjkzl, fskzl, fykzl, kfkzl,
-                        skill_0: schoolSkills[0], skill_1: schoolSkills[1],
-                        skill_2: schoolSkills[2], skill_3: schoolSkills[3],
-                        skill_4: schoolSkills[4], skill_5: schoolSkills[5],
-                        skill_6: schoolSkills[6],
-                        qs: lifeSkills.qs || 0, mx: lifeSkills.mx || 0,
-                        cWeapon: lifeSkills.cWeapon || 0, cook: lifeSkills.cook || 0,
-                        zy: lifeSkills.zy || 0, ys: lifeSkills.ys || 0,
-                        js: lifeSkills.js || 0, qj: lifeSkills.qj || 0,
-                        strong: lifeSkills.strong || 0, speed: lifeSkills.speed || 0
-                    });
-                } catch (e) {
-                    console.warn('解析角色数据失败:', e);
-                }
-            });
-            return results;
-        }
-
-        // 主流程：查找 tab → 提取当前页数据
         chrome.tabs.query({url: "*://xyq.cbg.163.com/*"}, async (tabs) => {
             if (!tabs || tabs.length === 0) {
                 chrome.runtime.sendMessage({
@@ -1433,32 +1228,48 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             const tab = pickBatchTab(tabs, false);
             const tabId = tab.id;
 
+            // 每日次数限制：先扣次数再提取，失败也计一次（避免被绕过）
+            const gate = await consumePageQuota();
+            if (!gate.ok) {
+                chrome.runtime.sendMessage({
+                    action: "batchUpdateData",
+                    error: '今日「计算当前页」次数已用完（' + gate.quota.limit + '/' + gate.quota.limit + '），请明天再试',
+                    quota: gate.quota
+                });
+                return;
+            }
+
             try {
-                // 滚动到底部触发懒加载，等待数据加载完成
-                await execScript(tabId, {world: "MAIN", function: scrollToBottom});
-                const dataLoaded = await execScript(tabId, {world: "MAIN", function: waitForDataLoad});
-                if (!dataLoaded) {
-                    // 如果等待超时，再额外等待一小段时间作为兜底
-                    await delay(1000);
+                let pageData = await execScript(tabId, {world: "MAIN", function: pcExtractListData});
+                if (!pageData || pageData.__error || !pageData.results || pageData.results.length === 0) {
+                    await delay(1500);
+                    pageData = await execScript(tabId, {world: "MAIN", function: pcExtractListData});
                 }
 
-                const results = await execScript(tabId, {function: extractPageData});
-
-                if (!results || results.length === 0) {
+                if (!pageData || pageData.__error) {
                     chrome.runtime.sendMessage({
                         action: "batchUpdateData",
-                        error: "未找到角色数据"
+                        error: (pageData && pageData.__error) || "提取失败",
+                        quota: gate.quota
+                    });
+                } else if (!pageData.results || pageData.results.length === 0) {
+                    chrome.runtime.sendMessage({
+                        action: "batchUpdateData",
+                        error: "未找到角色数据",
+                        quota: gate.quota
                     });
                 } else {
                     chrome.runtime.sendMessage({
                         action: "batchUpdateData",
-                        results: results
+                        results: pageData.results,
+                        quota: gate.quota
                     });
                 }
             } catch (e) {
                 chrome.runtime.sendMessage({
                     action: "batchUpdateData",
-                    error: "提取失败: " + e.message
+                    error: "提取失败: " + (e && e.message ? e.message : String(e)),
+                    quota: gate.quota
                 });
             }
         });
@@ -1469,6 +1280,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === "fetchQydFromDetail" && request.detailUrl) {
         const detailUrl = request.detailUrl;
         const ordersn = request.ordersn || '';
+        const targetUrl = detailUrl.split('#')[0];
 
         // 列表页能拿到的数据（修炼、师门、生活技能）已经和详情页一致，
         // 这里只补列表页没有的乾元丹/机缘。刚打开的新标签页可能还没渲染完，失败时重试。
@@ -1488,19 +1300,31 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         jyCur: data.jyCur !== undefined ? data.jyCur : null,
                         jyMax: data.jyMax !== undefined ? data.jyMax : null
                     });
-                } else if (attempt < 2) {
-                    setTimeout(() => readFullDetail(tabId, attempt + 1), 1500);
+                } else if (attempt < 3) {
+                    setTimeout(() => readFullDetail(tabId, attempt + 1), 2000);
                 }
+            });
+        }
+
+        // 新版详情页是 SPA，刚打开时需要更多时间渲染；按 URL 前缀找标签页更稳
+        function findDetailTab(cb) {
+            chrome.tabs.query({url: "*://xyq.cbg.163.com/*"}, (tabs) => {
+                const list = tabs || [];
+                const hit = list.find(t => (t.url || '').split('#')[0] === targetUrl)
+                    || list.find(t => targetUrl && (t.url || '').indexOf(targetUrl) === 0)
+                    || list.find(t => (t.url || '').indexOf('/web/equip/') === 0
+                        && ordersn && (t.url || '').indexOf(ordersn) !== -1);
+                cb(hit || null);
             });
         }
 
         // 等待详情页加载完成
         setTimeout(() => {
-            chrome.tabs.query({url: detailUrl}, (tabs) => {
-                if (!tabs || tabs.length === 0) return;
-                readFullDetail(tabs[0].id, 0);
+            findDetailTab((tab) => {
+                if (!tab) return;
+                readFullDetail(tab.id, 0);
             });
-        }, 3000);
+        }, 4000);
     }
 
     // 批量检测高价值道具/召唤兽（逐条打开详情页，在后台标签页中进行）

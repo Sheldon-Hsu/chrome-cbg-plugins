@@ -52,7 +52,10 @@ document.addEventListener('DOMContentLoaded', async function () {
         try {
             const u = new URL(url || '');
             if (isPocket) return u.pathname.indexOf('/cgi/mweb/equip/') !== -1;
-            return u.pathname === '/equip' || u.pathname.indexOf('/equip') === 0;
+            // 新版详情页：/web/equip/<serverid>/<eid>；旧版：/equip?s=..&eid=..
+            return u.pathname.indexOf('/web/equip/') === 0
+                || u.pathname === '/equip'
+                || u.pathname.indexOf('/equip/') === 0;
         } catch (e) {
             return false;
         }
@@ -105,30 +108,36 @@ document.addEventListener('DOMContentLoaded', async function () {
                                 if (items.length) info.count = items.length;
                             }
                         } else {
-                            const names = document.querySelector('.infoList li.names');
-                            if (names) {
-                                const t = clean(names.textContent);
-                                const ms = t.match(/服务器[：:]\s*(\S+)/);
-                                const mi = t.match(/\bID[：:]\s*(\d+)/);
-                                const ml = t.match(/等级[：:]\s*(\d+)/);
-                                if (ms) info.server = ms[1];
-                                if (mi) info.roleId = mi[1];
-                                if (ml) info.level = ml[1];
+                            // 新版详情页（/web/equip/<serverid>/<eid>）：class 带哈希，
+                            // 用文本标签 + 稳定的 class 前缀取值。
+                            const bodyText = clean(document.body.innerText);
+                            const sm = bodyText.match(/(?:^|\s)门派[：:]\s*([\u4e00-\u9fa5]+)/);
+                            if (sm) info.school = sm[1];
+                            const lm = bodyText.match(/级别[：:]\s*(\d+)/) || bodyText.match(/(\d+)\s*级/);
+                            if (lm) info.level = lm[1];
+                            const srvEl = document.querySelector('[class*="xyqServerName"]');
+                            if (srvEl) {
+                                info.server = clean(srvEl.textContent);
+                            } else {
+                                const sm2 = bodyText.match(/([\u4e00-\u9fa5]+区)-([\u4e00-\u9fa5]+)/);
+                                if (sm2) info.server = sm2[1] + '-' + sm2[2];
                             }
-                            const box = document.getElementById('role_info_box');
-                            if (box && box.dataset && box.dataset.school) info.school = box.dataset.school;
-                            const priceEl = document.querySelector('.infoList .price');
-                            if (priceEl) {
-                                const pm = clean(priceEl.textContent).match(/[￥¥]\s*([\d,]+(?:\.\d+)?)/);
-                                if (pm) info.price = pm[1].replace(/,/g, '');
+                            // 详情页顶部有“相似物品推荐”，class 选择器可能取到推荐价格，
+                            // 所以优先用「价格: ¥xxxx」这段正文
+                            let pm = bodyText.match(/价格[：:]\s*[¥￥]?\s*([\d,]+(?:\.\d+)?)/);
+                            if (!pm) {
+                                const priceEl = document.querySelector('[class*="price_"]');
+                                if (priceEl) pm = clean(priceEl.textContent).match(/[￥¥]\s*([\d,]+(?:\.\d+)?)/);
                             }
+                            if (pm) info.price = pm[1].replace(/,/g, '');
                             if (!info.server) {
-                                const pagerEl = document.querySelector('.pager_bar') || document.getElementById('pager_bar');
-                                const pt = clean(pagerEl && pagerEl.textContent);
-                                const mp = pt.match(/第\s*(\d+)\s*页/);
-                                if (mp) info.page = mp[1];
-                                const mt = pt.match(/共\s*(\d+)\s*页/);
-                                if (mt) info.totalPages = mt[1];
+                                // 列表页：没有具体角色信息时给出当前页 / 本页条数
+                                const rows = document.querySelectorAll('table tbody tr');
+                                if (rows.length) info.count = rows.length;
+                                const activeLi = Array.from(document.querySelectorAll('li')).find(
+                                    el => /(^|\s)on(_|\s|$)/.test(el.className || '') && /^\d+$/.test(el.textContent.trim())
+                                );
+                                if (activeLi) info.page = activeLi.textContent.trim();
                             }
                         }
                     } catch (e) {
