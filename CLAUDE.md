@@ -15,7 +15,7 @@ There is no build step, package manager, linter, or automated test suite (no `pa
 - Load unpacked: `chrome://extensions` → enable Developer Mode → Load unpacked → select the repo root.
 - After editing, click the reload icon on the extension card; then close/reopen the side panel.
 - The action click opens the side panel (`chrome.action.onClicked` in `background.js`).
-- Release archives live in `version/` (`cbg-calcuator-<version>.zip`); bump `version` in `manifest.json` first, then run `powershell -NoProfile -ExecutionPolicy Bypass -File build-package.ps1` (or double-click `build-package.cmd`). The script reads `version` from the manifest and packs `_locales/`, `data/`, `icons/` plus `background.js`, `batch.html`, `batch.js`, `index.html`, `index.js`, `manifest.json`, `sidebar.html`, `sidebar.js` with `manifest.json` at the zip root.
+- Release archives are built to `../cbg-calculator-version/cbg-calcuator-<version>.zip` by `build-package.ps1` (or `build-package.cmd`); bump `version` in `manifest.json` first, then run `powershell -NoProfile -ExecutionPolicy Bypass -File build-package.ps1`. The script reads `version` from the manifest and packs `_locales/`, `data/`, `icons/` plus `background.js`, `batch.html`, `batch.js`, `index.html`, `index.js`, `manifest.json`, `sidebar.html`, `sidebar.js` with `manifest.json` at the zip root. Historical zips are no longer kept in the repo (`version/` removed).
 - `html/*.mhtml` and `test/*.mhtml` are saved copies of the PC and pocket list/detail pages, kept as DOM-structure references for selector work. They are not wired into any test runner, and the batch code only queries real `xyq.cbg.163.com` tabs.
 
 ## Runtime architecture
@@ -135,4 +135,4 @@ The extension has no modules, so several algorithms are intentionally (or histor
 - `_locales/zh_CN/messages.json` — extension name/description/action title; `manifest.json` uses `__MSG_*`.
 - `html/`, `test/` — saved page snapshots and screenshots for selector reference.
 - `analyze/核心代码.txt` — captured CBG page parser source, useful for understanding the embedded `other_info` fields; not part of the extension.
-- `version/` — historical packaged zips.
+- `../cbg-calculator-version/` — release zips built by `build-package.ps1`/`build-package.cmd` (outside the repo).
