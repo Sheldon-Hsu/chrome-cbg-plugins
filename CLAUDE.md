@@ -15,7 +15,7 @@ There is no build step, package manager, linter, or automated test suite (no `pa
 - Load unpacked: `chrome://extensions` → enable Developer Mode → Load unpacked → select the repo root.
 - After editing, click the reload icon on the extension card; then close/reopen the side panel.
 - The action click opens the side panel (`chrome.action.onClicked` in `background.js`).
-- Release archives are kept by hand in `version/` (`cbg-calcuator-<version>.zip`); bump `version` in `manifest.json` when cutting one.
+- Release archives live in `version/` (`cbg-calcuator-<version>.zip`); bump `version` in `manifest.json` first, then run `powershell -NoProfile -ExecutionPolicy Bypass -File build-package.ps1` (or double-click `build-package.cmd`). The script reads `version` from the manifest and packs `_locales/`, `data/`, `icons/` plus `background.js`, `batch.html`, `batch.js`, `index.html`, `index.js`, `manifest.json`, `sidebar.html`, `sidebar.js` with `manifest.json` at the zip root.
 - `html/*.mhtml` and `test/*.mhtml` are saved copies of the PC and pocket list/detail pages, kept as DOM-structure references for selector work. They are not wired into any test runner, and the batch code only queries real `xyq.cbg.163.com` tabs.
 
 ## Runtime architecture
@@ -48,6 +48,7 @@ All messages are `chrome.runtime.sendMessage`. The service worker is the hub.
 | `pauseBatchCalc` / `resumeBatchCalc` / `stopBatchCalc` | batch | Set service-worker flags checked between pages/items |
 | `fetchQydFromDetail` | batch | After a row opens its detail tab, read only 乾元丹/机缘 (via `pcExtractDetailData`) and reply `qydFetched` (no high-value check) |
 | `getPageQuota` | batch | Reply `{ok, quota:{date,used,limit,remaining}}` for the daily 「计算当前页」 limit |
+| `getClientId` | batch/extension pages | Reply `{ok, clientId}`; lazily generates a UUID and persists it in `chrome.storage.local.cbgClientId` |
 | `batchHighValueScan` | batch | Open each result's detail page in a background tab and run the high-value check |
 | `stopHighValueScan` | batch | Stop the running high-value scan |
 | `batchUpdateData` | background → batch | `{results}` or `{error}` for one list page |
@@ -56,7 +57,7 @@ All messages are `chrome.runtime.sendMessage`. The service worker is the hub.
 | `highValueFetched` | background → batch | `{ordersn, detailUrl, hvDone, hvHigh, hvItemCount, hvItemBreakdown, hvAdvancedPetCount, hvPetChecked, hvLxValues, hvReasons, hvError}` |
 | `highValueScanProgress` | background → batch | `{status: scanning/done, index, total, stopped?}` |
 
-There is no persistent store besides `calcMode` and the 「计算当前页」 daily quota (`batchPageCalcQuota`); gold price, guozi price, and the four ratios live only in the inputs and reset to defaults on reload.
+There is no persistent store besides `calcMode`, the 「计算当前页」 daily quota (`batchPageCalcQuota`) and the client id (`cbgClientId`); gold price, guozi price, and the four ratios live only in the inputs and reset to defaults on reload.
 
 ### PC vs pocket mode
 
@@ -105,7 +106,8 @@ Lookup-table ranges: `qianyuandan` 0–9, `gongxiu`/`fangxiu`/`bbxiu` 0–25, `x
 ## Batch behavior
 
 - `batch.js` caches raw rows in `cachedRawData`, results in `cachedCalcResults`, and per-`ordersn` full data in `charDataMap`.
-- **「计算当前页」每日次数限制**: 每天最多 50 次（按本地日期 0 点重置）。`background.js` 的 `consumePageQuota()` 在提取前扣减，计数存 `chrome.storage.local` 的 `batchPageCalcQuota = {date:'YYYY-MM-DD', used:N}`（落盘在 Chrome 用户数据目录的 `Local Extension Settings/<扩展ID>/`，浏览器/插件重启不清零）。`batchFetchData` 超限时回 `{error, quota}` 且不提取；`batchUpdateData` 成功/失败都带回 `quota`，`batch.js` 用 `#page_quota` 显示「今日剩余 X/50 次」，剩 0 时禁用按钮；`getPageQuota` 用于页面加载时恢复显示。口袋版「计算多个角色」不受此限制。
+- **「计算当前页」每日次数限制（服务端计数）**: `background.js` 调 `E:\DATA\code\cbg-quota-server` 的 `GET /api/quota` / `POST /api/quota/consume`，用 `getOrCreateClientId()` 的 UUID 作为 `client_id`。`fetchServerQuota()` 读次数并写缓存；`consumeServerQuota()` 在 `batchFetchData` 提取前扣一次（8s 超时；网络失败/服务异常直接报错不提取；429 回「已用完」；先扣后提取，提取失败也算一次）。`batch.js` 用 `#page_quota` 显示「今日剩余 X/50 次」：初始读 `chrome.storage.local.batchPageCalcQuota` 缓存（服务端返回的 `{date,used,limit,remaining}`）并监听 `storage.onChanged`；打开页面、本地午夜、visibilitychange/focus 时向 background 发 `getPageQuota` 拉服务端值；点击后按钮先禁用，收到 `batchUpdateData`、storage 变化或 15 秒兜底后恢复；`sendBackground()` 用空回调吞掉 `lastError`。本地 `batchPageCalcQuota` 只做显示缓存，不是权威计数。`QUOTA_SERVER_URL` 在 `background.js`（当前 `http://120.26.30.91:8787/`），manifest 需要 `cookies` 权限和该地址的 `host_permissions`（不带端口，如 `http://120.26.30.91/*`）。口袋版「计算多个角色」不受此限制。
+- **客户端标识**: `background.js` 的 `getOrCreateClientId()` 在扩展安装时（`onInstalled`）和收到 `getClientId` 消息时生成 UUID（`crypto.randomUUID()`，不可用时用 `crypto.getRandomValues` 兜底），并双写到 `chrome.storage.local.cbgClientId` 和服务端地址（`QUOTA_SERVER_URL`，当前 `http://120.26.30.91:8787/`）下的 Cookie `cbg_client_id`（httpOnly、SameSite=Lax、有效期约 2 年但 Chrome 上限为 400 天）。读取顺序：storage → Cookie → 新生成。卸载扩展后 storage 被清空，Cookie 还在，重装后从 Cookie 恢复同一个 UUID、次数不重置；清 Cookie/站点数据、换浏览器/配置/设备仍会重置。manifest 需要 `cookies` 权限和该地址的 `host_permissions`（match pattern 不带端口，写 `http://120.26.30.91/*`）；换服务器地址时 `background.js` 的 `QUOTA_SERVER_URL` 和 manifest `host_permissions` 要一起改。供服务端计数（`E:\DATA\code\cbg-quota-server` 按 `client_id + 日期` 计数）使用。
 - `addToCompare` (checked by default) merges new pages/items into the cache and dedupes by `ordersn`; otherwise each run replaces the table.
 - Ratio or price changes trigger `recalculateAll()` over the cache; auto-batch pages always merge.
 - `ignore_huanian` (checked by default) drops rows whose `server` contains 花样年华.

@@ -418,29 +418,133 @@ document.addEventListener('DOMContentLoaded', async function () {
     const stopBtn = document.getElementById('stop_btn');
     const pauseButtons = document.getElementById('pause_buttons');
     const pageQuotaEl = document.getElementById('page_quota');
+    const PAGE_QUOTA_KEY = 'batchPageCalcQuota';
+    const PAGE_QUOTA_LIMIT = 50;
     let pageQuota = null;
+    let pageQuotaAwaiting = false;
+    let pageQuotaTimer = null;
 
-    // ===== 「计算当前页」每日次数显示（计数由 background.js 持久化在 chrome.storage.local）=====
-    function renderPageQuota(q) {
-        if (!q) return;
-        pageQuota = q;
-        if (pageQuotaEl) {
-            pageQuotaEl.textContent = '今日剩余 ' + q.remaining + '/' + q.limit + ' 次';
-            pageQuotaEl.classList.toggle('exhausted', q.remaining <= 0);
-            pageQuotaEl.title = '每天最多 ' + q.limit + ' 次，按本地日期 0 点重置';
-        }
-        if (batchBtn) {
-            batchBtn.disabled = q.remaining <= 0;
-            batchBtn.title = q.remaining <= 0 ? '今日次数已用完，请明天再试' : '';
-        }
+    // ===== 「计算当前页」每日次数显示 =====
+    // 计数由服务端负责；background.js 会把服务端返回的 quota 写入 chrome.storage.local 缓存。
+    // 这里监听 storage.onChanged 显示缓存，并主动向 background 拉取服务端最新值。
+    function quotaDateKey() {
+        const d = new Date();
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
     }
 
-    function refreshPageQuota() {
-        chrome.runtime.sendMessage({action: 'getPageQuota'}, (resp) => {
-            if (resp && resp.ok && resp.quota) renderPageQuota(resp.quota);
+    function normalizePageQuota(raw) {
+        // 服务端返回的 quota 结构：{date, used, limit, remaining}，直接使用
+        if (raw && typeof raw === 'object' &&
+            Number.isFinite(Number(raw.limit)) && Number.isFinite(Number(raw.remaining))) {
+            const limit = Math.max(0, Math.floor(Number(raw.limit)));
+            const remaining = Math.max(0, Math.floor(Number(raw.remaining)));
+            const used = Number.isFinite(Number(raw.used))
+                ? Math.max(0, Math.floor(Number(raw.used)))
+                : Math.max(0, limit - remaining);
+            return {date: raw.date || '', used: used, limit: limit, remaining: remaining};
+        }
+        // 兼容旧版本地缓存 {date, used}
+        const today = quotaDateKey();
+        const used = raw && raw.date === today ? Math.max(0, parseInt(raw.used, 10) || 0) : 0;
+        return {
+            date: today,
+            used: used,
+            limit: PAGE_QUOTA_LIMIT,
+            remaining: Math.max(0, PAGE_QUOTA_LIMIT - used)
+        };
+    }
+
+    function updateBatchButtonState() {
+        if (!batchBtn) return;
+        const exhausted = pageQuota && pageQuota.remaining <= 0;
+        batchBtn.disabled = !!exhausted || pageQuotaAwaiting;
+        batchBtn.title = exhausted ? '今日次数已用完，请明天再试' : '';
+    }
+
+    function renderPageQuota(q) {
+        pageQuota = q || normalizePageQuota(null);
+        if (pageQuotaEl) {
+            pageQuotaEl.textContent = '今日剩余 ' + pageQuota.remaining + '/' + pageQuota.limit + ' 次';
+            pageQuotaEl.classList.toggle('exhausted', pageQuota.remaining <= 0);
+            pageQuotaEl.title = '每天最多 ' + pageQuota.limit + ' 次，按服务端日期 0 点重置';
+        }
+        updateBatchButtonState();
+    }
+
+    function syncPageQuotaFromStorage() {
+        return new Promise((resolve) => {
+            chrome.storage.local.get([PAGE_QUOTA_KEY], (data) => {
+                resolve(normalizePageQuota(data && data[PAGE_QUOTA_KEY]));
+            });
+        }).then((q) => {
+            renderPageQuota(q);
+            return q;
         });
     }
-    refreshPageQuota();
+
+    // 向 background 拉取服务端最新次数（失败时 background 会带回本地缓存）
+    function refreshPageQuotaFromServer() {
+        return new Promise((resolve) => {
+            try {
+                chrome.runtime.sendMessage({action: 'getPageQuota'}, (resp) => {
+                    if (chrome.runtime.lastError) {
+                        resolve(null);
+                        return;
+                    }
+                    if (resp && resp.quota) {
+                        renderPageQuota(normalizePageQuota(resp.quota));
+                    }
+                    resolve(resp || null);
+                });
+            } catch (e) {
+                resolve(null);
+            }
+        });
+    }
+
+    // 不需要后台回包的消息：给个空回调吞掉 lastError，避免控制台刷
+    // "The message port closed before a response was received"
+    function sendBackground(message) {
+        try {
+            chrome.runtime.sendMessage(message, () => { void chrome.runtime.lastError; });
+        } catch (e) {
+            // 扩展上下文失效等情况，忽略
+        }
+    }
+
+    pageQuota = normalizePageQuota(null);
+    renderPageQuota(pageQuota);
+    syncPageQuotaFromStorage();
+    if (chrome.storage && chrome.storage.onChanged) {
+        chrome.storage.onChanged.addListener((changes, areaName) => {
+            if (areaName === 'local' && changes[PAGE_QUOTA_KEY]) {
+                renderPageQuota(normalizePageQuota(changes[PAGE_QUOTA_KEY].newValue));
+            }
+        });
+    }
+
+    // 首次打开批量页时向服务端拉取最新次数（失败则保留本地缓存显示）
+    refreshPageQuotaFromServer();
+
+    // 跨天自动刷新：到本地时间 0 点后向服务端重新拉取（服务端按日期重置）
+    function scheduleMidnightQuotaRefresh() {
+        const now = new Date();
+        const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 5);
+        const wait = Math.max(1000, nextMidnight.getTime() - now.getTime());
+        setTimeout(async () => {
+            await refreshPageQuotaFromServer();
+            scheduleMidnightQuotaRefresh();
+        }, wait);
+    }
+    scheduleMidnightQuotaRefresh();
+
+    // 侧边栏从后台切回前台时也向服务端同步一次（防止定时器被系统休眠/节流延迟）
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) refreshPageQuotaFromServer();
+    });
+    window.addEventListener('focus', () => {
+        refreshPageQuotaFromServer();
+    });
 
     // 自动计算状态标记
     let isAutoBatching = false;
@@ -550,7 +654,7 @@ document.addEventListener('DOMContentLoaded', async function () {
         // 展开：新标签页打开角色详情，并从详情页读取乾元丹
         if (detailUrl) {
             window.open(detailUrl, '_blank');
-            chrome.runtime.sendMessage({
+            sendBackground({
                 action: "fetchQydFromDetail",
                 detailUrl: detailUrl,
                 ordersn: row.dataset.ordersn || ''
@@ -686,7 +790,7 @@ document.addEventListener('DOMContentLoaded', async function () {
 
     // 返回按钮
     backBtn.addEventListener('click', function () {
-        chrome.runtime.sendMessage({action: "switchPage", page: "index.html"});
+        sendBackground({action: "switchPage", page: "index.html"});
     });
 
     // 打开独立单算窗口：批量任务继续在当前侧边栏运行
@@ -760,7 +864,7 @@ document.addEventListener('DOMContentLoaded', async function () {
     if (hvScanBtn) {
         hvScanBtn.addEventListener('click', function () {
             if (hvScanning) {
-                chrome.runtime.sendMessage({action: 'stopHighValueScan'});
+                sendBackground({action: 'stopHighValueScan'});
                 hvScanBtn.disabled = true;
                 hvScanBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 停止中...';
                 return;
@@ -797,7 +901,7 @@ document.addEventListener('DOMContentLoaded', async function () {
                 progressEl.style.display = 'block';
                 progressEl.textContent = '正在检测高价值道具/召唤兽...';
             }
-            chrome.runtime.sendMessage({action: 'batchHighValueScan', items: items});
+            sendBackground({action: 'batchHighValueScan', items: items});
         });
     }
 
@@ -826,11 +930,18 @@ document.addEventListener('DOMContentLoaded', async function () {
         }
 
         if (currentMode === 'pocket') {
-            chrome.runtime.sendMessage({action: "batchFetchPocketData"});
+            sendBackground({action: "batchFetchPocketData"});
         } else {
-            // 防止连点重复扣次数；返回消息里会带回最新次数并恢复按钮
-            batchBtn.disabled = true;
-            chrome.runtime.sendMessage({action: "batchFetchData"});
+            // 防止连点重复扣次数；后台回包（batchUpdateData）或兜底定时器会恢复按钮
+            pageQuotaAwaiting = true;
+            updateBatchButtonState();
+            clearTimeout(pageQuotaTimer);
+            pageQuotaTimer = setTimeout(() => {
+                // 后台异常/页面被中断时，避免按钮永久禁用
+                pageQuotaAwaiting = false;
+                syncPageQuotaFromStorage();
+            }, 15000);
+            sendBackground({action: "batchFetchData"});
         }
     });
 
@@ -919,7 +1030,7 @@ document.addEventListener('DOMContentLoaded', async function () {
             updateCacheStatus();
         }
 
-        chrome.runtime.sendMessage({action: "autoBatchPocketFetch", totalItems: totalItems});
+        sendBackground({action: "autoBatchPocketFetch", totalItems: totalItems});
     });
 
     // 暂停按钮
@@ -930,14 +1041,14 @@ document.addEventListener('DOMContentLoaded', async function () {
             pauseBtn.innerHTML = '<i class="fas fa-pause"></i> 暂停';
             pauseBtn.classList.remove('btn-warning');
             pauseBtn.classList.add('btn-secondary');
-            chrome.runtime.sendMessage({action: "resumeBatchCalc"});
+            sendBackground({action: "resumeBatchCalc"});
         } else {
             // 暂停计算
             isPaused = true;
             pauseBtn.innerHTML = '<i class="fas fa-play"></i> 继续';
             pauseBtn.classList.remove('btn-secondary');
             pauseBtn.classList.add('btn-warning');
-            chrome.runtime.sendMessage({action: "pauseBatchCalc"});
+            sendBackground({action: "pauseBatchCalc"});
         }
     });
 
@@ -955,7 +1066,7 @@ document.addEventListener('DOMContentLoaded', async function () {
         pocketBatchBtn.innerHTML = '<i class="fas fa-calculator"></i> 计算多个角色';
         pocketBatchBtn.classList.add('pulse');
         // 发送停止消息
-        chrome.runtime.sendMessage({action: "stopBatchCalc"});
+        sendBackground({action: "stopBatchCalc"});
         document.getElementById('batch_progress').textContent = '已停止计算';
     });
 
@@ -966,13 +1077,13 @@ document.addEventListener('DOMContentLoaded', async function () {
             const tbodyEl = document.getElementById('batch_tbody');
             const summaryEl = document.getElementById('batch_summary');
 
-            // 更新「计算当前页」剩余次数（持久化在 background 的 chrome.storage.local）
+            // 请求已返回：结束等待、按最新计数刷新（以 storage 为准，响应里没带 quota 也能恢复按钮）
+            pageQuotaAwaiting = false;
+            clearTimeout(pageQuotaTimer);
             if (request.quota) {
-                renderPageQuota(request.quota);
-            } else {
-                // 没带回次数（例如没找到列表页）时刷新一次，避免按钮一直禁用
-                refreshPageQuota();
+                renderPageQuota(normalizePageQuota(request.quota));
             }
+            syncPageQuotaFromStorage();
 
             if (request.error) {
                 progressEl.textContent = request.error;

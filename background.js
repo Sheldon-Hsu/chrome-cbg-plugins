@@ -17,70 +17,235 @@ let isBatchStopped = false;
 // 高价值检测扫描状态
 let isHighValueScanStopped = false;
 
-// ========== 「计算当前页」每日次数限制 ==========
-// 计数保存在 chrome.storage.local（Chrome 会把它写入用户目录下的
-// Local Extension Settings/<扩展ID>/ 缓存文件），浏览器/插件重启都不会清零。
-const DAILY_PAGE_CALC_LIMIT = 50;
+// ========== 「计算当前页」每日次数限制（服务端计数） ==========
+// 真正的计数由 cbg-quota-server 负责；本地 chrome.storage.local 只缓存服务端返回的 quota，用于显示。
 const PAGE_QUOTA_KEY = 'batchPageCalcQuota';
-let pageQuotaChain = Promise.resolve();
+const QUOTA_FETCH_TIMEOUT_MS = 8000;
 
-// 用本地日期做 key（本地时间 0 点自动进入新的一天）
-function quotaDateKey(d) {
-    const t = d || new Date();
-    const m = String(t.getMonth() + 1).padStart(2, '0');
-    const day = String(t.getDate()).padStart(2, '0');
-    return t.getFullYear() + '-' + m + '-' + day;
-}
-
-function normalizePageQuota(raw) {
-    const today = quotaDateKey();
-    const used = raw && raw.date === today
-        ? Math.max(0, parseInt(raw.used, 10) || 0)
-        : 0;
-    return {
-        date: today,
-        used: used,
-        limit: DAILY_PAGE_CALC_LIMIT,
-        remaining: Math.max(0, DAILY_PAGE_CALC_LIMIT - used)
-    };
-}
-
-function readPageQuota() {
+function readCachedQuota() {
     return new Promise((resolve) => {
         chrome.storage.local.get([PAGE_QUOTA_KEY], (data) => {
-            resolve(normalizePageQuota(data && data[PAGE_QUOTA_KEY]));
+            const quota = data && data[PAGE_QUOTA_KEY];
+            resolve(quota && typeof quota === 'object' ? quota : null);
         });
     });
 }
 
-function writePageQuota(quota) {
+function writeCachedQuota(quota) {
     return new Promise((resolve) => {
         chrome.storage.local.set({
-            [PAGE_QUOTA_KEY]: {date: quota.date, used: quota.used}
+            [PAGE_QUOTA_KEY]: {
+                date: quota.date,
+                used: quota.used,
+                limit: quota.limit,
+                remaining: quota.remaining
+            }
         }, () => resolve());
     });
 }
 
-// 串行执行，避免快速连点造成并发读改写
-function consumePageQuota() {
-    const run = async () => {
-        const quota = await readPageQuota();
-        if (quota.used >= quota.limit) {
-            return {ok: false, quota: quota};
+function quotaServerUrl(path) {
+    return QUOTA_SERVER_URL.replace(/\/+$/, '') + '/' + path.replace(/^\/+/, '');
+}
+
+function fetchWithTimeout(url, options, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+            try { controller.abort(); } catch (e) { /* 忽略 */ }
+        }, timeoutMs || QUOTA_FETCH_TIMEOUT_MS);
+        fetch(url, Object.assign({}, options || {}, {signal: controller.signal}))
+            .then((res) => res.text().then((text) => {
+                clearTimeout(timer);
+                let data = null;
+                try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+                resolve({status: res.status, ok: res.ok, data: data});
+            }))
+            .catch((err) => {
+                clearTimeout(timer);
+                reject(err);
+            });
+    });
+}
+
+// 从服务端读取今日次数，并更新本地缓存
+async function fetchServerQuota() {
+    const clientId = await getOrCreateClientId();
+    const url = quotaServerUrl('api/quota') + '?client_id=' + encodeURIComponent(clientId);
+    const resp = await fetchWithTimeout(url, {method: 'GET'}, QUOTA_FETCH_TIMEOUT_MS);
+    if (!resp.ok || !resp.data || !resp.data.quota) {
+        throw new Error('次数服务返回异常（HTTP ' + resp.status + '）');
+    }
+    const quota = resp.data.quota;
+    await writeCachedQuota(quota);
+    return quota;
+}
+
+// 向服务端扣一次次数，并更新本地缓存。返回 {ok, quota} / {ok:false, exhausted:true, quota}
+async function consumeServerQuota() {
+    const clientId = await getOrCreateClientId();
+    const url = quotaServerUrl('api/quota/consume');
+    const resp = await fetchWithTimeout(url, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({client_id: clientId})
+    }, QUOTA_FETCH_TIMEOUT_MS);
+    if (resp.status === 429 && resp.data && resp.data.quota) {
+        await writeCachedQuota(resp.data.quota);
+        return {ok: false, exhausted: true, quota: resp.data.quota};
+    }
+    if (!resp.ok || !resp.data || !resp.data.ok || !resp.data.quota) {
+        const msg = (resp.data && (resp.data.message || resp.data.error)) || ('HTTP ' + resp.status);
+        throw new Error(msg);
+    }
+    const quota = resp.data.quota;
+    await writeCachedQuota(quota);
+    return {ok: true, quota: quota};
+}
+
+// ========== 客户端标识（服务端计数用） ==========
+// 首次使用时生成一个 UUID，并同时保存到：
+//   1) chrome.storage.local.cbgClientId（本地副本）
+//   2) 服务端地址下的 Cookie cbg_client_id（Cookie 不随扩展卸载删除，用于卸载重装后恢复）
+// 浏览器重启、扩展重载都不会变；卸载重装后从 Cookie 恢复同一个 UUID，次数不会重置。
+// 注意：QUOTA_SERVER_URL 要和 manifest.json 的 host_permissions 保持一致；
+//       当前指向已部署的计数服务（120.26.30.91:8787），换地址时这两处一起改。
+const CLIENT_ID_KEY = 'cbgClientId';
+const CLIENT_ID_RE = /^[A-Za-z0-9_.:@\-]{1,128}$/;
+const QUOTA_SERVER_URL = 'http://120.26.30.91:8787/';
+const CLIENT_ID_COOKIE = 'cbg_client_id';
+let clientIdPromise = null;
+
+function generateClientId() {
+    try {
+        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+            return crypto.randomUUID();
         }
-        const used = quota.used + 1;
-        const next = {
-            date: quota.date,
-            used: used,
-            limit: quota.limit,
-            remaining: Math.max(0, quota.limit - used)
-        };
-        await writePageQuota(next);
-        return {ok: true, quota: next};
-    };
-    const p = pageQuotaChain.then(run, run);
-    pageQuotaChain = p.catch(() => {});
-    return p;
+        if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+            const bytes = new Uint8Array(16);
+            crypto.getRandomValues(bytes);
+            return Array.from(bytes, function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+        }
+    } catch (e) {
+        // 忽略，走最后的兜底
+    }
+    return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12);
+}
+
+function isValidClientId(value) {
+    return typeof value === 'string' && CLIENT_ID_RE.test(value);
+}
+
+function readStoredClientId() {
+    return new Promise((resolve) => {
+        chrome.storage.local.get([CLIENT_ID_KEY], (data) => {
+            resolve(data && data[CLIENT_ID_KEY]);
+        });
+    });
+}
+
+function writeStoredClientId(id) {
+    return new Promise((resolve) => {
+        chrome.storage.local.set({[CLIENT_ID_KEY]: id}, () => resolve());
+    });
+}
+
+function readClientIdCookie() {
+    return new Promise((resolve) => {
+        if (typeof chrome === 'undefined' || !chrome.cookies || !chrome.cookies.get) {
+            resolve(null);
+            return;
+        }
+        try {
+            chrome.cookies.get({url: QUOTA_SERVER_URL, name: CLIENT_ID_COOKIE}, (cookie) => {
+                if (chrome.runtime.lastError) {
+                    resolve(null);
+                    return;
+                }
+                resolve(cookie && typeof cookie.value === 'string' ? cookie.value : null);
+            });
+        } catch (e) {
+            resolve(null);
+        }
+    });
+}
+
+function writeClientIdCookie(id) {
+    return new Promise((resolve) => {
+        if (typeof chrome === 'undefined' || !chrome.cookies || !chrome.cookies.set) {
+            resolve();
+            return;
+        }
+        try {
+            chrome.cookies.set({
+                url: QUOTA_SERVER_URL,
+                name: CLIENT_ID_COOKIE,
+                value: id,
+                path: '/',
+                httpOnly: true,
+                secure: /^https:/i.test(QUOTA_SERVER_URL),
+                sameSite: 'lax',
+                expirationDate: Math.floor(Date.now() / 1000) + 2 * 365 * 24 * 60 * 60
+            }, () => {
+                void chrome.runtime.lastError;
+                resolve();
+            });
+        } catch (e) {
+            resolve();
+        }
+    });
+}
+
+// 保证 Cookie 存在且与 storage 中的值一致（Cookie 被清掉/被改动时用 storage 补回）
+function ensureClientIdCookie(id) {
+    return new Promise((resolve) => {
+        if (typeof chrome === 'undefined' || !chrome.cookies || !chrome.cookies.get) {
+            resolve();
+            return;
+        }
+        try {
+            chrome.cookies.get({url: QUOTA_SERVER_URL, name: CLIENT_ID_COOKIE}, (cookie) => {
+                if (chrome.runtime.lastError) {
+                    resolve();
+                    return;
+                }
+                if (cookie && cookie.value === id) {
+                    resolve();
+                    return;
+                }
+                writeClientIdCookie(id).then(resolve);
+            });
+        } catch (e) {
+            resolve();
+        }
+    });
+}
+
+// 读取已有 client_id；顺序：storage -> Cookie -> 新生成（生成后双写）。
+// 并发调用共享同一个进行中的 Promise；完成后释放缓存，保证 storage 被清空后能重新生成/恢复。
+function getOrCreateClientId() {
+    if (!clientIdPromise) {
+        const p = (async () => {
+            const stored = await readStoredClientId();
+            if (isValidClientId(stored)) {
+                await ensureClientIdCookie(stored);
+                return stored;
+            }
+            const cookieValue = await readClientIdCookie();
+            if (isValidClientId(cookieValue)) {
+                await writeStoredClientId(cookieValue);
+                return cookieValue;
+            }
+            const id = generateClientId();
+            await Promise.all([writeStoredClientId(id), writeClientIdCookie(id)]);
+            return id;
+        })();
+        clientIdPromise = p;
+        p.finally(() => {
+            if (clientIdPromise === p) clientIdPromise = null;
+        }).catch(() => {});
+    }
+    return clientIdPromise;
 }
 
 // 检查是否暂停的辅助函数
@@ -905,6 +1070,8 @@ chrome.runtime.onInstalled.addListener(() => {
     chrome.sidePanel.setOptions({
         enabled: true
     });
+    // 预生成客户端标识，供服务端计数使用
+    getOrCreateClientId().catch(() => {});
 });
 
 
@@ -914,10 +1081,29 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return;
     }
 
-    // 查询「计算当前页」今日剩余次数（batch.js 打开时刷新显示）
+    // 查询「计算当前页」今日剩余次数（向服务端获取；失败时返回本地缓存）
     if (request.action === "getPageQuota") {
-        readPageQuota().then((quota) => {
-            sendResponse({ok: true, quota: quota});
+        fetchServerQuota().then((quota) => {
+            sendResponse({ok: true, quota: quota, source: 'server'});
+        }).catch((e) => {
+            readCachedQuota().then((quota) => {
+                sendResponse({
+                    ok: false,
+                    error: String(e && e.message ? e.message : e),
+                    quota: quota,
+                    source: 'cache'
+                });
+            });
+        });
+        return true;
+    }
+
+    // 查询/生成用于服务端计数的客户端标识
+    if (request.action === "getClientId") {
+        getOrCreateClientId().then((clientId) => {
+            sendResponse({ok: true, clientId: clientId});
+        }).catch((e) => {
+            sendResponse({ok: false, error: String(e && e.message ? e.message : e)});
         });
         return true;
     }
@@ -1228,8 +1414,19 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             const tab = pickBatchTab(tabs, false);
             const tabId = tab.id;
 
-            // 每日次数限制：先扣次数再提取，失败也计一次（避免被绕过）
-            const gate = await consumePageQuota();
+            // 每日次数限制：先向服务端扣次数再提取，提取失败也计一次（避免被绕过）
+            let gate;
+            try {
+                gate = await consumeServerQuota();
+            } catch (e) {
+                const cached = await readCachedQuota();
+                chrome.runtime.sendMessage({
+                    action: "batchUpdateData",
+                    error: "无法连接次数服务，请稍后重试：" + (e && e.message ? e.message : String(e)),
+                    quota: cached
+                });
+                return;
+            }
             if (!gate.ok) {
                 chrome.runtime.sendMessage({
                     action: "batchUpdateData",

@@ -4,7 +4,7 @@
   "minimum_chrome_version": "114",
   "name": "__MSG_extName__",
   "description": "__MSG_extDesc__",
-  "version": "2.4",
+  "version": "2.3",
 
   "background": {
     "service_worker": "background.js"
@@ -32,10 +32,11 @@
   "side_panel": {
     "default_path": "index.html"
   },
-  "permissions": [ "scripting","sidePanel","tabs","storage"],
+  "permissions": [ "scripting","sidePanel","tabs","storage","cookies"],
   "host_permissions": [
     "*://xyq.cbg.163.com/*",
     "*://xyq-m.cbg.163.com/*",
-    "file:///*/*"
+    "file:///*/*",
+    "http://120.26.30.91/*"
   ]
 }
